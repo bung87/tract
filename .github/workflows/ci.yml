@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: jiro4989/setup-nim-action@v2
+        with:
+          nim-version: "stable"
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build CLI
+        run: nimble build -y
+
+      - name: Run tests
+        run: nimble test -y
+
+      - name: Smoke-test CLI
+        run: |
+          ./tract info tests/data/fixtures/conv.onnx
+          ./tract dump tests/data/fixtures/norm.onnx --optimize > /dev/null
+
+  mobilenet:
+    name: mobilenetv2 (ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: jiro4989/setup-nim-action@v2
+        with:
+          nim-version: "stable"
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Download MobileNetV2 test data
+        run: sh tools/fetch_mobilenet.sh
+
+      - name: Run tests including MobileNetV2
+        run: nimble test -y

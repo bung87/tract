@@ -1,0 +1,19 @@
+# Nim build artifacts
+.nimcache/
+tests/bin/
+nimble.develop
+nimble.paths
+/tract
+
+# Large test data downloaded by `nimble mobilenet` (see tools/fetch_mobilenet.sh)
+tests/data/mobilenetv2-7.onnx
+tests/data/grace_hopper_3_224_224.f32.raw
+
+# Python cache
+__pycache__/
+*.pyc
+
+# Local tooling / editor files
+.venv/
+.DS_Store
+.workbuddy/

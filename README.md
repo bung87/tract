@@ -1,0 +1,211 @@
+# tract (Nim port)
+
+[![CI](https://github.com/bung87/tract/actions/workflows/ci.yml/badge.svg)](https://github.com/bung87/tract/actions/workflows/ci.yml)
+[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE)
+
+A tiny, no-nonsense, self-contained neural network inference engine for Nim,
+ported from Sonos' [tract](https://github.com/sonos/tract) (Rust).
+
+It loads ONNX models with a hand-written protobuf reader, builds a typed
+compute graph with symbolic shapes, runs graph optimizations (constant folding,
+identity elimination, BatchNorm→Conv folding, dead code elimination) and
+executes the result on a portable CPU runtime. It has **no external Nim
+dependencies** — only the Nim standard library.
+
+> This is an independent, partial port focused on CPU inference of ONNX
+> models. It mirrors tract's pipeline and API style (`onnx().load(...)`,
+> `set_input_fact`, `analyse`, `into_model`, `into_runnable`, `spawn_state`,
+> `run`) rather than being a line-by-line translation of the Rust crates.
+
+## Requirements
+
+- Nim >= 2.0 (tested with Nim 2.2.12, macOS arm64; portable to Linux)
+- Nimble (for `nimble build` / `nimble test`)
+
+## Install / use as a Nimble package
+
+Install straight from GitHub (requires Nim >= 2.0 and Nimble):
+
+```sh
+nimble install https://github.com/bung87/tract@#head
+```
+
+From a checkout:
+
+```sh
+nimble build          # builds the `tract` CLI
+nimble test           # runs the test suite
+```
+
+To use it from another project, either `nimble develop` inside this directory
+or add it as a dependency in your `.nimble` file:
+
+```nim
+requires "https://github.com/bung87/tract@#head"
+```
+
+Once the package is listed in the [Nimble package directory](https://github.com/nim-lang/packages),
+`requires "tract >= 0.1.0"` will work as usual.
+
+## Quick start
+
+```nim
+import tract
+
+# Load an ONNX model
+let im = onnx().load("mobilenetv2-7.onnx")
+echo im.inputCount()               # 1
+echo im.inputName(0)              # "data"
+echo im.inputFact(0)              # "1,3,224,224,f32"
+
+# Optionally override input facts (symbolic or concrete)
+# im.setInputFact("data", parseFact("N,3,224,224,f32"))
+
+im.analyse()                       # shape/dtype inference + output checks
+echo im.outputFact(0)              # "1,1000,f32"
+
+let runnable = im.intoRunnable()   # optimize: fold constants, fold BatchNorm...
+let state = spawnState(runnable)
+let outputs = state.run(@[inputTensor])   # seq[Tensor]
+```
+
+`loadOnnx(path)` is shorthand for `onnx().load(path)`, and
+`loadOnnxBuffer(data, name)` parses a serialized model held in memory.
+`runtimeForName("default")` returns a CPU `Runtime` supporting
+`prepare(model)`.
+
+### Core types
+
+- `Tensor` — row-major raw bytes with a `DType` and `shape`; helpers include
+  `tensor(shape, data)`, `fromSlice[T]`, `fromRawBytes`, `zeros`, `ones`,
+  `full`, `scalar`, `toSeq[T]`, `toFloats`, `convertTo`, `reshape`, `flatten`,
+  `allClose`, `at[T]`.
+- `DType` — `bool`, `u8/u16/u32/u64`, `i8/i16/i32/i64`, `f16/bf16/f32/f64`,
+  with `parseDType("float32")`, `promoteDTypes`, `dtypeSize`.
+- `Fact` — a `DType` plus `seq[Dim]`; parses/renders the tract format
+  `"1,3,224,224,f32"` and symbolic `"N,3,H,W,f32"` via `parseFact`.
+- `Dim` — symbolic dimensions with arithmetic (`+ - * div max min`),
+  `evalDim(env)`, `dimConst`, `dimSym`, `dimUnknown`.
+- `npy.nim` — `loadNpy(path)` / `saveNpy(t, path)` (v1/v2/v3 headers, numeric
+  dtypes, bool, scalar and Fortran-order reading).
+- `model.nim` — `Model`, `Node`, `Edge`; build graphs programmatically with
+  `newModel()`, `addInput`, `addConst`, `addNode`, `addOutput`,
+  `inferModelFacts`, `runModel`. Multi-output ops use output slots on edges.
+- `op.nim` / `infer.nim` / `eval*.nim` — typed operator descriptors, shape and
+  dtype inference, and CPU kernels.
+- `onnx_proto.nim` / `onnx.nim` — protobuf reader and ONNX → `Model` importer
+  with an `InferenceModel` wrapper.
+- `optim.nim` — constant folding, identity / inference-mode Dropout removal,
+  BatchNorm folding into the preceding Conv (fresh weight/bias constants, safe
+  when initializers are shared), dead code elimination.
+- `runtime.nim` — `Runnable`, `State`, `Runtime`.
+- `src/tract.nim` — library entry point (re-exports the modules) and the
+  `tract` CLI.
+
+### Supported ONNX operators
+
+Element-wise: `Add`, `Sub`, `Mul`, `Div`, `Pow`, `Max`, `Min`, `Mod`, `PRelu`,
+`Sum`, `Mean`, `Neg`, `Abs`, `Reciprocal`, `Sqrt`, `Exp`, `Log`, `Ceil`,
+`Floor`, `Round`, `Sign`, `Sin`, `Cos`, `Tan`, `Asin`, `Acos`, `Atan`, `Sinh`,
+`Cosh`, `Sigmoid`, `Tanh`, `Relu`, `LeakyRelu`, `Elu`, `Selu`, `HardSigmoid`,
+`HardSwish`, `Softplus`, `Softsign`, `Gelu`, `Mish`, `Silu`/`Swish`, `Erf`,
+`Clip`.
+
+Comparisons/logic: `Equal`, `Greater`, `GreaterOrEqual`, `Less`,
+`LessOrEqual`, `And`, `Or`, `Xor`, `Not`, `Where`.
+
+Neural net: `Softmax` (legacy and opset 13+ semantics), `LogSoftmax`,
+`MatMul`, `Gemm`, `Conv` (groups, depthwise, dilation, pads, `auto_pad`),
+`ConvTranspose`, `MaxPool` (dilations, ceil mode, optional indices output),
+`AveragePool` (`count_include_pad`, ceil mode), `GlobalAveragePool`,
+`GlobalMaxPool`, `BatchNormalization`, `LayerNormalization`.
+
+Shape/array: `Reshape` (0/-1/allowzero), `Flatten`, `Squeeze`, `Unsqueeze`,
+`Transpose`, `Concat`, `Split`, `Slice` (negative indices, steps), `Gather`,
+`Pad` (constant/reflect/edge), `Tile`, `Expand`, `Shape` (start/end),
+`ConstantOfShape`, `Range`, `Cast`, `Identity`, `Dropout` (inference mode),
+`Resize`/`Upsample` (nearest/linear, common coordinate transformation and
+nearest modes), `Constant`.
+
+Reductions/indexing: `ReduceSum`, `ReduceMean`, `ReduceMax`, `ReduceMin`,
+`ReduceProd`, `ReduceL1`, `ReduceL2`, `ReduceLogSum`, `ReduceLogSumExp`,
+`ReduceSumSquare`, `ArgMax`, `ArgMin`, `CumSum`, `TopK`,
+`QuantizeLinear`, `DequantizeLinear`.
+
+Both legacy attribute-based forms (for example opset 7/9/11 `Slice`, `Pad`,
+`Clip`, `Squeeze`, `Unsqueeze`, `Split`, `ReduceSum`, `TopK`) and newer
+input-based forms are handled by the importer.
+
+### CLI
+
+```sh
+nimble build
+./tract info  tests/data/mobilenetv2-7.onnx
+./tract dump  tests/data/mobilenetv2-7.onnx [--optimize]
+./tract run   tests/data/mobilenetv2-7.onnx tests/data/grace_hopper_3_224_224.f32.raw \
+              --raw --fact 1,3,224,224,f32 --top 5 --output logits.npy
+./tract run   model.onnx input.npy -o output.npy
+./tract bench model.onnx input.npy --runs 20 --warmup 2
+```
+
+`run` and `bench` accept `.npy` inputs by default; `--raw` reads raw
+little-endian bytes whose shape/dtype come from the model input fact or
+`--fact`. Multiple inputs can be given with repeated `--input name=file.npy`.
+
+## Testing
+
+```sh
+nimble test
+```
+
+This runs:
+
+1. `tests/tcore.nim` — facts/dims/tensors/npy, symbolic model building,
+   runtime checks, error handling, optimizer and API behavior.
+2. `tests/tfixtures.nim` — runs 25 generated ONNX fixture models (189 outputs
+   covering all supported op families, including legacy opsets) and compares
+   them against golden `.npy` outputs produced by `onnxruntime`.
+3. `tests/tmobilenet.nim` — MobileNetV2 on `grace_hopper`: checks that
+   BatchNormalization is folded away, argmax is `652`, and top-5 indices/values
+   and the first five logits match upstream tract/onnxruntime references
+   within `1e-3`. It skips with instructions when the model/input are absent.
+
+### Fixtures and test data
+
+```sh
+nimble mobilenet     # downloads tests/data/mobilenetv2-7.onnx and grace_hopper input
+nimble testModels    # regenerates fixtures/golden outputs
+```
+
+`tools/gen_fixtures.py` needs Python 3 with `numpy`, `onnx` and
+`onnxruntime` (install them in a virtualenv; e.g.
+`python3 -m venv .venv && .venv/bin/pip install numpy onnx onnxruntime`, then
+run `.venv/bin/python tools/gen_fixtures.py`). The generated ONNX models and
+golden `.npy` files are small and already included under `tests/data/`.
+
+Continuous integration runs the full test suite on Linux and macOS, plus
+MobileNetV2 with downloaded test data, via
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml).
+
+## Limitations / differences from upstream tract
+
+- CPU runtime only (no GPU/Metal/CUDA backends); no NNEF/TF/other format
+  loaders besides ONNX, no model serialization.
+- Operator coverage is broad but not exhaustive: control-flow
+  (`If`/`Loop`/`Scan`), recurrent ops (`LSTM`/`GRU`), `Einsum`, `GridSample`,
+  `NonMaxSuppression`, `OneHot`, `ScatterND`, `Cubic` Resize mode, sparse
+  tensors, external functions and the `ai.onnx.ml` domain are not supported and
+  fail with an explicit error.
+- No fused int8/quantized convolution kernels; `QuantizeLinear` /
+  `DequantizeLinear` are implemented as element-wise ops.
+- `f16`/`bf16` tensors are converted to `f32` for computation in most kernels.
+- `inferModelFacts` keeps the declared rank/dtype checks on graph outputs but
+  trusts inferred concrete dimensions, so input facts can be overridden (for
+  example a dynamic batch size) without conflicting with hard-coded exports.
+
+## License and credits
+
+This port is based on the architecture and API of
+[sonos/tract](https://github.com/sonos/tract), Copyright Sonos, Inc., and is
+distributed under the same dual license: MIT or Apache-2.0. See `LICENSE`,
+`LICENSE-MIT` and `LICENSE-APACHE`.

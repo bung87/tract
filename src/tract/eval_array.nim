@@ -1,0 +1,641 @@
+## CPU kernels for shape/array manipulation, padding, gathering and resize.
+import std/[math, algorithm]
+import errors, dtype, tensor, op, shapes, eval_math
+
+proc decodeCoords*(flat: int, shape: openArray[int], coords: var seq[int]) =
+  var rem = flat
+  for i in countdown(shape.len - 1, 0):
+    coords[i] = rem mod shape[i]
+    rem = rem div shape[i]
+
+proc intsOf*(t: Tensor): seq[int64] =
+  ## Exact integer view for int tensors; float tensors are truncated.
+  let n = t.numel
+  result = newSeq[int64](n)
+  if n == 0: return
+  case t.dtype
+  of dtI64:
+    let p = cast[ptr UncheckedArray[int64]](addr t.data[0])
+    for i in 0..<n: result[i] = p[i]
+  of dtI32:
+    let p = cast[ptr UncheckedArray[int32]](addr t.data[0])
+    for i in 0..<n: result[i] = int64(p[i])
+  of dtI16:
+    let p = cast[ptr UncheckedArray[int16]](addr t.data[0])
+    for i in 0..<n: result[i] = int64(p[i])
+  of dtI8:
+    let p = cast[ptr UncheckedArray[int8]](addr t.data[0])
+    for i in 0..<n: result[i] = int64(p[i])
+  of dtU8:
+    let p = cast[ptr UncheckedArray[uint8]](addr t.data[0])
+    for i in 0..<n: result[i] = int64(p[i])
+  of dtU16:
+    let p = cast[ptr UncheckedArray[uint16]](addr t.data[0])
+    for i in 0..<n: result[i] = int64(p[i])
+  of dtU32:
+    let p = cast[ptr UncheckedArray[uint32]](addr t.data[0])
+    for i in 0..<n: result[i] = int64(p[i])
+  of dtBool:
+    for i in 0..<n: result[i] = (if t.data[i] != 0: 1 else: 0)
+  else:
+    let f = t.toFloats()
+    for i in 0..<n: result[i] = int64(f[i])
+
+proc unarySameShape*(x: Tensor, outDType: DType, shape: seq[int] = @[]): Tensor =
+  ## Copy `x` into a new tensor (used for reshape-like ops).
+  let sh = if shape.len == 0 and x.shape.len > 0: x.shape else: shape
+  result = Tensor(dtype: outDType, shape: sh)
+  if x.data.len > 0:
+    result.data = newSeqUninit[byte](x.data.len)
+    copyMem(addr result.data[0], unsafeAddr x.data[0], x.data.len)
+
+# ---------------------------------------------------------------------------
+# Reshape family
+# ---------------------------------------------------------------------------
+
+proc evalReshape*(op: Op, inputs: openArray[Tensor]): Tensor =
+  let x = inputs[0]
+  let shapeVals = intsOf(inputs[1])
+  var outShape = newSeq[int](shapeVals.len)
+  var inferIdx = -1
+  var known = 1
+  for i, v in shapeVals:
+    if v == 0 and not op.allowzero:
+      check(i < x.shape.len, "Reshape: 0 at axis " & $i & " but input rank is " & $x.shape.len)
+      outShape[i] = x.shape[i]
+      known *= outShape[i]
+    elif v == -1:
+      check(inferIdx < 0, "Reshape: at most one -1 dimension")
+      inferIdx = i
+    elif v < 0:
+      tractError("Reshape: invalid target dimension " & $v)
+    else:
+      outShape[i] = int(v)
+      known *= outShape[i]
+  if inferIdx >= 0:
+    check(known > 0 and x.numel mod known == 0,
+          "Reshape: cannot reshape " & $x.shape & " into " & $shapeVals)
+    outShape[inferIdx] = x.numel div known
+  check(shapeNumel(outShape) == x.numel,
+        "Reshape: cannot reshape " & $x.shape & " into " & $shapeVals)
+  x.reshape(outShape)
+
+proc evalFlatten*(op: Op, inputs: openArray[Tensor]): Tensor =
+  let x = inputs[0]
+  let axis = normalizeFlattenAxis(if op.hasAxis: op.axis else: 1, x.shape.len)
+  let a = prodInts(x.shape[0 ..< axis])
+  let b = prodInts(x.shape[axis ..< x.shape.len])
+  x.reshape([a, b])
+
+proc evalSqueeze*(op: Op, inputs: openArray[Tensor]): Tensor =
+  let x = inputs[0]
+  var axes: seq[int]
+  if inputs.len > 1 and not inputs[1].isNil:
+    let raw = intsOf(inputs[1])
+    if raw.len > 0:
+      var rax: seq[int]
+      for v in raw: rax.add int(v)
+      axes = normalizeAxes(rax, x.shape.len)
+    else:
+      for i, d in x.shape:
+        if d == 1: axes.add i
+  else:
+    for i, d in x.shape:
+      if d == 1: axes.add i
+  var outShape: seq[int]
+  for i, d in x.shape:
+    if i in axes:
+      check(d == 1, "Squeeze: axis " & $i & " has dimension " & $d & " != 1")
+    else:
+      outShape.add d
+  x.reshape(outShape)
+
+proc evalUnsqueeze*(op: Op, inputs: openArray[Tensor]): Tensor =
+  let x = inputs[0]
+  let raw = intsOf(inputs[1])
+  let outRank = x.shape.len + raw.len
+  var axes: seq[int]
+  for a in raw: axes.add normalizeAxis(int(a), outRank)
+  for i in 0..<axes.len:
+    for j in i + 1 ..< axes.len:
+      check(axes[i] != axes[j], "Unsqueeze: duplicate axis " & $axes[i])
+  var outShape: seq[int]
+  var src = 0
+  for i in 0..<outRank:
+    if i in axes: outShape.add 1
+    else:
+      outShape.add x.shape[src]
+      inc src
+  x.reshape(outShape)
+
+proc evalTranspose*(op: Op, inputs: openArray[Tensor]): Tensor =
+  let x = inputs[0]
+  let rank = x.shape.len
+  var perm: seq[int]
+  if op.hasAxes and op.axes.len > 0:
+    perm = op.axes
+  else:
+    for i in countdown(rank - 1, 0): perm.add i
+  check(perm.len == rank, "Transpose: perm length mismatch")
+  var outShape = newSeq[int](rank)
+  for i, p in perm: outShape[i] = x.shape[p]
+  result = newTensorUninit(x.dtype, outShape)
+  let n = x.numel
+  if n == 0: return
+  let esz = dtypeSize(x.dtype)
+  let inStr = stridesFor(x.shape)
+  let src = cast[ptr UncheckedArray[byte]](addr x.data[0])
+  let dst = cast[ptr UncheckedArray[byte]](addr result.data[0])
+  var coords = newSeq[int](rank)
+  for i in 0..<n:
+    decodeCoords(i, outShape, coords)
+    var inOff = 0
+    for ax in 0..<rank:
+      inOff += coords[ax] * inStr[perm[ax]]
+    copyMem(addr dst[i * esz], addr src[inOff * esz], esz)
+
+# ---------------------------------------------------------------------------
+# Concat / Split
+# ---------------------------------------------------------------------------
+
+proc evalConcat*(op: Op, inputs: openArray[Tensor]): Tensor =
+  var present: seq[Tensor]
+  for t in inputs:
+    if not t.isNil: present.add t
+  check(present.len >= 1, "Concat: needs at least one input")
+  let rank = present[0].shape.len
+  let axis = normalizeAxis(if op.hasAxis: op.axis else: 0, rank)
+  var dt = present[0].dtype
+  for t in present: dt = promoteDTypes(dt, t.dtype)
+  var outShape = present[0].shape
+  var sumAxis = 0
+  for t in present:
+    check(t.shape.len == rank, "Concat: input rank mismatch")
+    sumAxis += t.shape[axis]
+  outShape[axis] = sumAxis
+  result = newTensorUninit(dt, outShape)
+  let esz = dtypeSize(dt)
+  let outer = prodInts(outShape[0 ..< axis])
+  let inner = prodInts(outShape[axis + 1 ..< rank])
+  let dst = cast[ptr UncheckedArray[byte]](addr result.data[0])
+  var offset = 0
+  for t0 in present:
+    let t = if t0.dtype == dt: t0 else: t0.convertTo(dt)
+    let chunk = t.shape[axis] * inner
+    if chunk > 0:
+      let src = cast[ptr UncheckedArray[byte]](addr t.data[0])
+      for o in 0..<outer:
+        copyMem(addr dst[(o * sumAxis + offset) * inner * esz],
+                addr src[(o * t.shape[axis]) * inner * esz],
+                chunk * esz)
+    offset += t.shape[axis]
+
+proc evalSplit*(op: Op, inputs: openArray[Tensor], nOutputs: int): seq[Tensor] =
+  let x = inputs[0]
+  let rank = x.shape.len
+  let axis = normalizeAxis(if op.hasAxis: op.axis else: 0, rank)
+  var splits: seq[int]
+  if inputs.len > 1 and not inputs[1].isNil:
+    for v in intsOf(inputs[1]): splits.add int(v)
+    check(splits.len == nOutputs, "Split: split sizes count mismatch")
+  else:
+    let d = x.shape[axis]
+    check(d mod nOutputs == 0, "Split: axis dimension " & $d & " not divisible by " & $nOutputs)
+    for i in 0..<nOutputs: splits.add d div nOutputs
+  var total = 0
+  for s in splits:
+    check(s >= 0, "Split: negative split size")
+    total += s
+  check(total == x.shape[axis], "Split: split sizes sum " & $total & " != axis dim " & $x.shape[axis])
+  let esz = dtypeSize(x.dtype)
+  let outer = prodInts(x.shape[0 ..< axis])
+  let inner = prodInts(x.shape[axis + 1 ..< rank])
+  let src = if x.numel > 0: cast[ptr UncheckedArray[byte]](addr x.data[0]) else: nil
+  var offset = 0
+  result = @[]
+  for s in splits:
+    var shape = x.shape
+    shape[axis] = s
+    var outT = newTensorUninit(x.dtype, shape)
+    if s > 0 and outer > 0 and inner > 0:
+      let dst = cast[ptr UncheckedArray[byte]](addr outT.data[0])
+      for o in 0..<outer:
+        copyMem(addr dst[(o * s) * inner * esz],
+                addr src[(o * x.shape[axis] + offset) * inner * esz],
+                s * inner * esz)
+    result.add outT
+    offset += s
+
+# ---------------------------------------------------------------------------
+# Slice / Gather
+# ---------------------------------------------------------------------------
+
+proc evalSlice*(op: Op, inputs: openArray[Tensor]): Tensor =
+  let x = inputs[0]
+  let rank = x.shape.len
+  let starts = intsOf(inputs[1])
+  let ends = intsOf(inputs[2])
+  check(starts.len == ends.len, "Slice: starts/ends length mismatch")
+  var rawAxes: seq[int64]
+  if inputs.len > 3 and not inputs[3].isNil: rawAxes = intsOf(inputs[3])
+  var axes: seq[int]
+  if rawAxes.len > 0:
+    var rax: seq[int]
+    for v in rawAxes: rax.add int(v)
+    axes = normalizeAxes(rax, rank)
+  else:
+    for i in 0..<starts.len: axes.add i
+  check(axes.len == starts.len, "Slice: axes length mismatch")
+  var steps: seq[int64]
+  if inputs.len > 4 and not inputs[4].isNil:
+    steps = intsOf(inputs[4])
+    check(steps.len == starts.len, "Slice: steps length mismatch")
+  else:
+    for i in 0..<starts.len: steps.add 1
+  var first = newSeq[int](rank)
+  var stepArr = newSeq[int](rank)
+  var outShape = x.shape
+  for i in 0..<rank:
+    first[i] = 0
+    stepArr[i] = 1
+  for i in 0..<axes.len:
+    let ax = axes[i]
+    let r = computeSliceAxis(x.shape[ax], starts[i], ends[i], steps[i])
+    first[ax] = r.first
+    stepArr[ax] = int(steps[i])
+    outShape[ax] = r.count
+  result = newTensorUninit(x.dtype, outShape)
+  let n = result.numel
+  if n == 0 or x.numel == 0: return
+  let esz = dtypeSize(x.dtype)
+  let inStr = stridesFor(x.shape)
+  let src = cast[ptr UncheckedArray[byte]](addr x.data[0])
+  let dst = cast[ptr UncheckedArray[byte]](addr result.data[0])
+  var coords = newSeq[int](rank)
+  for i in 0..<n:
+    decodeCoords(i, outShape, coords)
+    var inOff = 0
+    for ax in 0..<rank:
+      let c = first[ax] + coords[ax] * stepArr[ax]
+      inOff += c * inStr[ax]
+    copyMem(addr dst[i * esz], addr src[inOff * esz], esz)
+
+proc evalGather*(op: Op, inputs: openArray[Tensor]): Tensor =
+  let data = inputs[0]
+  let indices = inputs[1]
+  let rank = data.shape.len
+  let axis = normalizeAxis(if op.hasAxis: op.axis else: op.gatherAxis, rank)
+  let idxVals = intsOf(indices)
+  let outShape = data.shape[0 ..< axis] & indices.shape & data.shape[axis + 1 ..< rank]
+  result = newTensorUninit(data.dtype, outShape)
+  if result.numel == 0: return
+  let esz = dtypeSize(data.dtype)
+  let outer = prodInts(data.shape[0 ..< axis])
+  let axisDim = data.shape[axis]
+  let inner = prodInts(data.shape[axis + 1 ..< rank])
+  let idxCount = indices.numel
+  let src = cast[ptr UncheckedArray[byte]](addr data.data[0])
+  let dst = cast[ptr UncheckedArray[byte]](addr result.data[0])
+  for o in 0..<outer:
+    for j in 0..<idxCount:
+      var idx = int(idxVals[j])
+      if idx < 0: idx += axisDim
+      check(idx >= 0 and idx < axisDim, "Gather: index " & $idxVals[j] &
+            " out of range for axis dimension " & $axisDim)
+      let inOff = (o * axisDim + idx) * inner * esz
+      let outOff = (o * idxCount + j) * inner * esz
+      copyMem(addr dst[outOff], addr src[inOff], inner * esz)
+
+# ---------------------------------------------------------------------------
+# Pad / Tile / Expand
+# ---------------------------------------------------------------------------
+
+proc reflectIndex(p: int, dim: int): int =
+  if dim <= 1: return 0
+  let period = 2 * (dim - 1)
+  var m = floorMod(p, period)
+  if m >= dim: m = period - m
+  m
+
+proc evalPad*(op: Op, inputs: openArray[Tensor]): Tensor =
+  let x = inputs[0]
+  let rank = x.shape.len
+  let rawPads = intsOf(inputs[1])
+  var axes: seq[int]
+  if inputs.len > 3 and not inputs[3].isNil:
+    let rawAxes = intsOf(inputs[3])
+    if rawAxes.len > 0:
+      var rax: seq[int]
+      for v in rawAxes: rax.add int(v)
+      axes = normalizeAxes(rax, rank)
+    else:
+      for i in 0..<rank: axes.add i
+  else:
+    for i in 0..<rank: axes.add i
+  check(rawPads.len == 2 * axes.len, "Pad: pads length mismatch")
+  var padB = newSeq[int](rank)
+  var padE = newSeq[int](rank)
+  for i, ax in axes:
+    padB[ax] = int(rawPads[i])
+    padE[ax] = int(rawPads[axes.len + i])
+  var outShape = newSeq[int](rank)
+  for i in 0..<rank:
+    outShape[i] = x.shape[i] + padB[i] + padE[i]
+    check(outShape[i] >= 0, "Pad: negative output dimension on axis " & $i)
+  result = newTensorUninit(x.dtype, outShape)
+  let n = result.numel
+  if n == 0: return
+  let esz = dtypeSize(x.dtype)
+  let inStr = stridesFor(x.shape)
+  let src = if x.numel > 0: cast[ptr UncheckedArray[byte]](addr x.data[0]) else: nil
+  let dst = cast[ptr UncheckedArray[byte]](addr result.data[0])
+  let mode = if op.mode.len > 0: op.mode else: "constant"
+  check(mode in ["constant", "reflect", "edge"], "Pad: unsupported mode " & mode)
+  var constRaw: uint64 = 0
+  var constBytes: array[8, byte]
+  if mode == "constant" and inputs.len > 2 and not inputs[2].isNil:
+    var cv = inputs[2]
+    if cv.dtype != x.dtype: cv = cv.convertTo(x.dtype)
+    check(cv.numel == 1, "Pad: constant_value must be a scalar")
+    constRaw = cv.getRawVal(0)
+  if mode == "constant":
+    for b in 0..<esz: constBytes[b] = byte((constRaw shr (8 * b)) and 0xFF)
+  var coords = newSeq[int](rank)
+  for i in 0..<n:
+    decodeCoords(i, outShape, coords)
+    var valid = true
+    var inOff = 0
+    for ax in 0..<rank:
+      if x.shape[ax] == 0:
+        valid = false
+        break
+      var ic = coords[ax] - padB[ax]
+      if ic < 0 or ic >= x.shape[ax]:
+        case mode
+        of "constant":
+          valid = false
+          break
+        of "edge":
+          ic = clamp(ic, 0, x.shape[ax] - 1)
+        of "reflect":
+          ic = reflectIndex(ic, x.shape[ax])
+        else: discard
+      inOff += ic * inStr[ax]
+    if valid:
+      copyMem(addr dst[i * esz], addr src[inOff * esz], esz)
+    else:
+      if mode == "constant":
+        copyMem(addr dst[i * esz], addr constBytes[0], esz)
+      else:
+        zeroMem(addr dst[i * esz], esz)
+
+proc evalTile*(op: Op, inputs: openArray[Tensor]): Tensor =
+  let x = inputs[0]
+  let reps = intsOf(inputs[1])
+  check(reps.len == x.shape.len, "Tile: repeats length mismatch")
+  var outShape = newSeq[int](x.shape.len)
+  for i in 0..<x.shape.len:
+    check(reps[i] >= 0, "Tile: negative repeat")
+    outShape[i] = x.shape[i] * int(reps[i])
+  result = newTensorUninit(x.dtype, outShape)
+  let n = result.numel
+  if n == 0: return
+  let esz = dtypeSize(x.dtype)
+  let inStr = stridesFor(x.shape)
+  let src = cast[ptr UncheckedArray[byte]](addr x.data[0])
+  let dst = cast[ptr UncheckedArray[byte]](addr result.data[0])
+  var coords = newSeq[int](x.shape.len)
+  var inCoords = newSeq[int](x.shape.len)
+  for i in 0..<n:
+    decodeCoords(i, outShape, coords)
+    var inOff = 0
+    for ax in 0..<x.shape.len:
+      inCoords[ax] = if x.shape[ax] == 0: 0 else: coords[ax] mod x.shape[ax]
+      inOff += inCoords[ax] * inStr[ax]
+    copyMem(addr dst[i * esz], addr src[inOff * esz], esz)
+
+proc evalExpand*(op: Op, inputs: openArray[Tensor]): Tensor =
+  let x = inputs[0]
+  let targetRaw = intsOf(inputs[1])
+  var target = newSeq[int](targetRaw.len)
+  for i, v in targetRaw: target[i] = int(v)
+  let outShape = broadcastShapes(x.shape, target)
+  result = newTensorUninit(x.dtype, outShape)
+  let n = result.numel
+  if n == 0: return
+  let esz = dtypeSize(x.dtype)
+  let xStr = broadcastStrides(x.shape, outShape)
+  let src = cast[ptr UncheckedArray[byte]](addr x.data[0])
+  let dst = cast[ptr UncheckedArray[byte]](addr result.data[0])
+  let rank = outShape.len
+  var idx = newSeq[int](rank)
+  var off = 0
+  for i in 0..<n:
+    copyMem(addr dst[i * esz], addr src[off * esz], esz)
+    for ax in countdown(rank - 1, 0):
+      inc idx[ax]
+      off += xStr[ax]
+      if idx[ax] < outShape[ax]: break
+      let over = idx[ax]
+      idx[ax] = 0
+      off -= over * xStr[ax]
+
+# ---------------------------------------------------------------------------
+# Shape / ConstantOfShape / Range / Cast / Identity / Dropout
+# ---------------------------------------------------------------------------
+
+proc evalShape*(op: Op, inputs: openArray[Tensor]): Tensor =
+  let x = inputs[0]
+  let rank = x.shape.len
+  var start = if op.hasShapeStart: op.shapeStart else: 0
+  var stop = if op.hasShapeEnd: op.shapeEnd else: rank
+  if start < 0: start += rank
+  if stop < 0: stop += rank
+  start = clamp(start, 0, rank)
+  stop = clamp(stop, 0, rank)
+  let length = max(0, stop - start)
+  var vals = newSeq[int64](length)
+  for i in 0..<length: vals[i] = x.shape[start + i].int64
+  fromSlice([length], vals)
+
+proc evalConstantOfShape*(op: Op, inputs: openArray[Tensor]): Tensor =
+  let shapeVals = intsOf(inputs[0])
+  var shape = newSeq[int](shapeVals.len)
+  for i, v in shapeVals: shape[i] = int(v)
+  var dt = dtF32
+  var raw: uint64 = 0
+  if not op.value.isNil:
+    dt = op.value.dtype
+    if op.value.numel > 0: raw = op.value.getRawVal(0)
+  result = newTensorZeroed(dt, shape)
+  let n = result.numel
+  if n == 0: return
+  let esz = dtypeSize(dt)
+  if raw == 0: return
+  for i in 0..<n:
+    copyMem(addr result.data[i * esz], addr raw, esz)
+
+proc evalRange*(op: Op, inputs: openArray[Tensor]): Tensor =
+  let start = inputs[0].toFloats()[0]
+  let limit = inputs[1].toFloats()[0]
+  let delta = inputs[2].toFloats()[0]
+  check(delta != 0.0, "Range: delta cannot be zero")
+  let dt = promoteDTypes(inputs[0].dtype, promoteDTypes(inputs[1].dtype, inputs[2].dtype))
+  let n = max(0, int(ceil((limit - start) / delta)))
+  result = newTensorUninit(dt, [n])
+  for i in 0..<n:
+    let v = start + float64(i) * delta
+    let raw = fromF64(dt, v)
+    copyMem(addr result.data[i * dtypeSize(dt)], addr raw, dtypeSize(dt))
+
+proc evalCast*(op: Op, inputs: openArray[Tensor]): Tensor =
+  inputs[0].convertTo(op.toDType)
+
+# ---------------------------------------------------------------------------
+# Resize / Upsample
+# ---------------------------------------------------------------------------
+
+proc coordinateToIndex(coord, inLen, outLen: float64, mode: string): float64 =
+  case mode
+  of "half_pixel": (coord + 0.5) / (outLen / inLen) - 0.5
+  of "half_pixel_symmetric":
+    let adjustment = outLen / inLen
+    let center = inLen / 2.0
+    let offset = center * (1.0 - adjustment)
+    if outLen > 0:
+      (coord + 0.5) / adjustment - 0.5 + offset
+    else: 0.0
+  of "pytorch_half_pixel":
+    if outLen > 1.0: (coord + 0.5) / (outLen / inLen) - 0.5 else: 0.0
+  of "align_corners":
+    if outLen > 1.0: coord * (inLen - 1.0) / (outLen - 1.0) else: 0.0
+  of "asymmetric": coord / (outLen / inLen)
+  of "tf_half_pixel_for_nn": (coord + 0.5) / (outLen / inLen)
+  else:
+    tractError("Resize: unsupported coordinate_transformation_mode " & mode)
+
+type
+  Tap = object
+    idx: int
+    weight: float64
+
+proc axisTaps(inLen, outLen: int, mode, coordMode, nearestMode: string,
+              excludeOutside: bool, taps: var seq[seq[Tap]]) =
+  taps = newSeq[seq[Tap]](outLen)
+  if coordMode == "tf_crop_and_resize":
+    tractError("Resize: tf_crop_and_resize (ROI) is not supported")
+  for o in 0..<outLen:
+    let c = coordinateToIndex(float64(o), float64(inLen), float64(outLen), coordMode)
+    if mode == "nearest":
+      var idx: float64
+      case nearestMode
+      of "round_prefer_floor":
+        let fl = floor(c)
+        idx = if c - fl <= 0.5: fl else: fl + 1.0
+      of "round_prefer_ceil":
+        idx = floor(c + 0.5)
+      of "floor": idx = floor(c)
+      of "ceil": idx = ceil(c)
+      else: tractError("Resize: unsupported nearest_mode " & nearestMode)
+      let i = clamp(int(idx), 0, inLen - 1)
+      taps[o] = @[Tap(idx: i, weight: 1.0)]
+    elif mode == "linear":
+      let lo = int(floor(c))
+      let frac = c - float64(lo)
+      let hi = lo + 1
+      let loIn = lo >= 0 and lo < inLen
+      let hiIn = hi >= 0 and hi < inLen
+      var wLo = 1.0 - frac
+      var wHi = frac
+      if excludeOutside:
+        if not loIn: wLo = 0.0
+        if not hiIn: wHi = 0.0
+        let total = wLo + wHi
+        if total != 0.0:
+          wLo /= total
+          wHi /= total
+        else:
+          let i = clamp(lo, 0, inLen - 1)
+          taps[o] = @[Tap(idx: i, weight: 1.0)]
+          continue
+      var t: seq[Tap]
+      if wLo != 0.0:
+        t.add Tap(idx: clamp(lo, 0, inLen - 1), weight: wLo)
+      if wHi != 0.0:
+        t.add Tap(idx: clamp(hi, 0, inLen - 1), weight: wHi)
+      taps[o] = t
+    else:
+      tractError("Resize: unsupported mode " & mode)
+
+proc resizeAxis[T](x: Tensor, axis, outLen: int, mode, coordMode, nearestMode: string,
+                   excludeOutside: bool): Tensor =
+  let shape = x.shape
+  let inLen = shape[axis]
+  let outer = prodInts(shape[0 ..< axis])
+  let inner = prodInts(shape[axis + 1 ..< shape.len])
+  var outShape = shape
+  outShape[axis] = outLen
+  result = newTensorUninit(x.dtype, outShape)
+  let n = result.numel
+  if n == 0: return
+  var taps: seq[seq[Tap]]
+  axisTaps(inLen, outLen, mode, coordMode, nearestMode, excludeOutside, taps)
+  let xp = cast[ptr UncheckedArray[T]](addr x.data[0])
+  let op64 = cast[ptr UncheckedArray[T]](addr result.data[0])
+  for o in 0..<outer:
+    let inBase = o * inLen * inner
+    let outBase = o * outLen * inner
+    for j in 0..<inner:
+      for k in 0..<outLen:
+        var acc = 0.0
+        for t in taps[k]:
+          acc += t.weight * float64(xp[inBase + t.idx * inner + j])
+        op64[outBase + k * inner + j] = T(acc)
+
+proc evalResize*(op: Op, inputs: openArray[Tensor]): Tensor =
+  var x = inputs[0]
+  let rank = x.shape.len
+  var axes: seq[int]
+  if op.hasAxes and op.axes.len > 0:
+    axes = normalizeAxes(op.axes, rank)
+  else:
+    for i in 0..<rank: axes.add i
+  var outSizes = newSeq[int](axes.len)
+  # sizes input (index 3) has precedence
+  var haveSizes = false
+  if inputs.len > 3 and not inputs[3].isNil:
+    let sv = intsOf(inputs[3])
+    if sv.len > 0:
+      check(sv.len == axes.len, "Resize: sizes length mismatch")
+      for i in 0..<axes.len: outSizes[i] = int(sv[i])
+      haveSizes = true
+  var scales: seq[float64]
+  if not haveSizes:
+    var scaleT: Tensor = nil
+    if inputs.len > 2 and not inputs[2].isNil: scaleT = inputs[2]
+    elif inputs.len == 2 and not inputs[1].isNil: scaleT = inputs[1]
+    if scaleT.isNil: tractError("Resize: neither scales nor sizes provided")
+    scales = scaleT.toFloats()
+    check(scales.len == axes.len, "Resize: scales length mismatch")
+    for i in 0..<axes.len:
+      check(scales[i] > 0.0, "Resize: scales must be positive")
+      outSizes[i] = int(floor(float64(x.shape[axes[i]]) * scales[i] + 1e-9))
+  let mode = if op.mode.len > 0: op.mode else: "nearest"
+  check(mode in ["nearest", "linear"], "Resize: unsupported mode " & mode)
+  let coordMode = if op.coordMode.len > 0: op.coordMode else: "half_pixel"
+  let nearestMode = if op.nearestMode.len > 0: op.nearestMode else: "round_prefer_floor"
+  var dt = x.dtype
+  let back = dt in {dtF16, dtBF16}
+  if back:
+    x = x.convertTo(dtF32)
+    dt = dtF32
+  var cur = x
+  for i, ax in axes:
+    if cur.shape[ax] == outSizes[i]: continue
+    var next = newTensorUninit(dt, cur.shape)  # placeholder shape, replaced below
+    withNumericType(dt):
+      next = resizeAxis[Elem](cur, ax, outSizes[i], mode, coordMode, nearestMode, op.excludeOutside)
+    cur = next
+  if back:
+    return cur.convertTo(inputs[0].dtype)
+  cur
