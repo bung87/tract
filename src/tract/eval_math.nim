@@ -1,6 +1,8 @@
 ## CPU kernels for element-wise math, logic, softmax, MatMul and Gemm.
 import std/math
-import errors, dtype, tensor, op, shapes
+import errors, dtype, tensor, op, shapes, parallel
+when defined(macosx) and not defined(tractNoAmx):
+  import amx
 
 {.push boundChecks: off, overflowChecks: off, rangeChecks: off.}
 
@@ -112,12 +114,11 @@ proc roundHalfEven*(x: float64): float64 =
   let fi = int64(f)
   if (fi and 1'i64) == 0: f else: f + 1.0
 
-proc unaryFloatKernel[T: SomeFloat](kind: OpKind, a, outT: Tensor,
-                                    alpha, beta, gamma: float32) =
-  let n = a.numel
-  if n == 0: return
-  let ap = cast[ptr UncheckedArray[T]](addr a.data[0])
-  let dp = cast[ptr UncheckedArray[T]](addr outT.data[0])
+proc unaryFloatRange[T: SomeFloat](kind: OpKind,
+                                  ap, dp: ptr UncheckedArray[T],
+                                  i0, i1: int,
+                                  alpha, beta, gamma: float32) =
+  if i0 >= i1: return
   let al = float64(alpha)
   let be = float64(beta)
   let ga = float64(gamma)
@@ -125,27 +126,27 @@ proc unaryFloatKernel[T: SomeFloat](kind: OpKind, a, outT: Tensor,
   # activations (no per-element float64 promotion or branchy dispatch).
   case kind
   of okRelu:
-    for i in 0..<n:
+    for i in i0..<i1:
       let v = ap[i]
       dp[i] = (if v < T(0): T(0) else: v)
     return
   of okLeakyRelu:
     let a32 = T(alpha)
-    for i in 0..<n:
+    for i in i0..<i1:
       let v = ap[i]
       dp[i] = (if v >= T(0): v else: v * a32)
     return
   of okHardSigmoid:
     let a32 = T(alpha)
     let b32 = T(beta)
-    for i in 0..<n:
+    for i in i0..<i1:
       var z = a32 * ap[i] + b32
       if z < T(0): z = T(0)
       elif z > T(1): z = T(1)
       dp[i] = z
     return
   of okHardSwish:
-    for i in 0..<n:
+    for i in i0..<i1:
       let v = ap[i]
       var z = v / T(6) + T(0.5)
       if z < T(0): z = T(0)
@@ -153,7 +154,7 @@ proc unaryFloatKernel[T: SomeFloat](kind: OpKind, a, outT: Tensor,
       dp[i] = v * z
     return
   else: discard
-  for i in 0..<n:
+  for i in i0..<i1:
     let x = float64(ap[i])
     var z: float64
     case kind
@@ -195,6 +196,36 @@ proc unaryFloatKernel[T: SomeFloat](kind: OpKind, a, outT: Tensor,
     else:
       tractError("unary float kernel: unsupported op")
     dp[i] = T(z)
+
+type
+  UnaryChunkJob[T] = object
+    ap, dp: ptr UncheckedArray[T]
+    n: int
+    kind: OpKind
+    alpha, beta, gamma: float32
+
+proc unaryChunkProc[T](arg: pointer, chunk, nChunks: int) {.nimcall, gcsafe.} =
+  let j = cast[ptr UnaryChunkJob[T]](arg)
+  let i0 = (chunk * j.n) div nChunks
+  let i1 = ((chunk + 1) * j.n) div nChunks
+  unaryFloatRange(j.kind, j.ap, j.dp, i0, i1, j.alpha, j.beta, j.gamma)
+
+proc unaryFloatKernel[T: SomeFloat](kind: OpKind, a, outT: Tensor,
+                                    alpha, beta, gamma: float32) =
+  let n = a.numel
+  if n == 0: return
+  let ap = cast[ptr UncheckedArray[T]](addr a.data[0])
+  let dp = cast[ptr UncheckedArray[T]](addr outT.data[0])
+  if n >= 262_144 and threadCount() > 1:
+    let nChunks = min(n div 65536 + 1, threadCount() * 4)
+    var job = UnaryChunkJob[T](ap: ap, dp: dp, n: n, kind: kind,
+                              alpha: alpha, beta: beta, gamma: gamma)
+    if nChunks > 1:
+      parallelFor(nChunks, unaryChunkProc[T], addr job)
+    else:
+      unaryFloatRange(kind, ap, dp, 0, n, alpha, beta, gamma)
+    return
+  unaryFloatRange(kind, ap, dp, 0, n, alpha, beta, gamma)
 
 # Gelu has two variants (erf and tanh approximation); handled separately to
 # keep the main loop above branch-light.
@@ -390,6 +421,104 @@ proc cmpVal[T](kind: OpKind, x, y: T): bool {.inline.} =
     of okLessOrEqual: x <= y
     else: false
 
+type
+  ArithChunkJob[T] = object
+    ap, bp, dp: ptr UncheckedArray[T]
+    n: int
+    kind: OpKind
+    fmodAttr: bool
+    powMode: int  # -1: general binary; 0: x^2; 1: sqrt(x); 2: 1/x; 3: pow(x, expVal)
+    expVal: float64
+
+proc arithChunk[T](arg: pointer, chunk, nChunks: int) {.nimcall, gcsafe.} =
+  let j = cast[ptr ArithChunkJob[T]](arg)
+  let i0 = (chunk * j.n) div nChunks
+  let i1 = ((chunk + 1) * j.n) div nChunks
+  let ap = j.ap
+  let bp = j.bp
+  let dp = j.dp
+  when T is SomeFloat:
+    if j.powMode >= 0:
+      case j.powMode
+      of 0:
+        for i in i0..<i1: dp[i] = ap[i] * ap[i]
+      of 1:
+        for i in i0..<i1: dp[i] = T(sqrt(float64(ap[i])))
+      of 2:
+        for i in i0..<i1: dp[i] = T(1.0 / float64(ap[i]))
+      else:
+        let e = j.expVal
+        for i in i0..<i1: dp[i] = T(pow(float64(ap[i]), e))
+      return
+  when T is SomeNumber:
+    case j.kind
+    of okAdd:
+      for i in i0..<i1: dp[i] = ap[i] + bp[i]
+      return
+    of okSub:
+      for i in i0..<i1: dp[i] = ap[i] - bp[i]
+      return
+    of okMul:
+      for i in i0..<i1: dp[i] = ap[i] * bp[i]
+      return
+    else:
+      discard
+    when T is SomeFloat:
+      if j.kind == okDiv:
+        for i in i0..<i1: dp[i] = ap[i] / bp[i]
+        return
+  for i in i0..<i1:
+    dp[i] = arithVal(j.kind, ap[i], bp[i], j.fmodAttr)
+
+proc runArithParallel[T](ap, bp, dp: ptr UncheckedArray[T], n: int,
+                         kind: OpKind, fmodAttr: bool, powMode: int,
+                         expVal: float64 = 0.0) =
+  var job = ArithChunkJob[T](ap: ap, bp: bp, dp: dp, n: n, kind: kind,
+                             fmodAttr: fmodAttr, powMode: powMode, expVal: expVal)
+  if n >= 262_144 and threadCount() > 1:
+    let nChunks = min(n div 65536 + 1, threadCount() * 4)
+    if nChunks > 1:
+      parallelFor(nChunks, arithChunk[T], addr job)
+      return
+  arithChunk[T](addr job, 0, 1)
+
+type
+  BcastArithJob[T] = object
+    ap, bp, dp: ptr UncheckedArray[T]
+    outShape, aStr, bStr: ptr UncheckedArray[int]
+    n, rank: int
+    kind: OpKind
+    fmodAttr: bool
+
+proc bcastArithChunk[T](arg: pointer, chunk, nChunks: int) {.nimcall, gcsafe.} =
+  let j = cast[ptr BcastArithJob[T]](arg)
+  let i0 = (chunk * j.n) div nChunks
+  let i1 = ((chunk + 1) * j.n) div nChunks
+  var idx: array[32, int]
+  var aOff = 0
+  var bOff = 0
+  if j.rank <= 32:
+    var rem = i0
+    for ax in countdown(j.rank - 1, 0):
+      idx[ax] = rem mod j.outShape[ax]
+      rem = rem div j.outShape[ax]
+    for ax in 0 ..< j.rank:
+      aOff += idx[ax] * j.aStr[ax]
+      bOff += idx[ax] * j.bStr[ax]
+  let kind = j.kind
+  let fmodAttr = j.fmodAttr
+  for i in i0 ..< i1:
+    j.dp[i] = arithVal(kind, j.ap[aOff], j.bp[bOff], fmodAttr)
+    for ax in countdown(j.rank - 1, 0):
+      inc idx[ax]
+      aOff += j.aStr[ax]
+      bOff += j.bStr[ax]
+      if idx[ax] < j.outShape[ax]: break
+      let over = idx[ax]
+      idx[ax] = 0
+      aOff -= over * j.aStr[ax]
+      bOff -= over * j.bStr[ax]
+
 proc binaryArithKernel[T](kind: OpKind, a, b, outT: Tensor, fmodAttr: bool) =
   let n = outT.numel
   if n == 0: return
@@ -397,13 +526,38 @@ proc binaryArithKernel[T](kind: OpKind, a, b, outT: Tensor, fmodAttr: bool) =
   let bp = cast[ptr UncheckedArray[T]](addr b.data[0])
   let dp = cast[ptr UncheckedArray[T]](addr outT.data[0])
   let outShape = outT.shape
+  when T is SomeFloat:
+    if kind == okPow and b.numel == 1 and a.shape == outShape:
+      let e = float64(bp[0])
+      if e == 2.0:
+        runArithParallel(ap, bp, dp, n, kind, fmodAttr, 0)
+        return
+      elif e == 0.5:
+        runArithParallel(ap, bp, dp, n, kind, fmodAttr, 1)
+        return
+      elif e == -1.0:
+        runArithParallel(ap, bp, dp, n, kind, fmodAttr, 2)
+        return
+      elif e == 1.0:
+        copyMem(dp, ap, n * sizeof(T))
+        return
   if a.shape == outShape and b.shape == outShape:
-    for i in 0..<n:
-      dp[i] = arithVal(kind, ap[i], bp[i], fmodAttr)
+    runArithParallel(ap, bp, dp, n, kind, fmodAttr, -1)
     return
   let aStr = broadcastStrides(a.shape, outShape)
   let bStr = broadcastStrides(b.shape, outShape)
   let rank = outShape.len
+  if n >= 262_144 and threadCount() > 1 and rank <= 32:
+    var job = BcastArithJob[T](
+      ap: ap, bp: bp, dp: dp,
+      outShape: cast[ptr UncheckedArray[int]](addr outShape[0]),
+      aStr: cast[ptr UncheckedArray[int]](addr aStr[0]),
+      bStr: cast[ptr UncheckedArray[int]](addr bStr[0]),
+      n: n, rank: rank, kind: kind, fmodAttr: fmodAttr)
+    let nChunks = min(n div 65536 + 1, threadCount() * 4)
+    if nChunks > 1:
+      parallelFor(nChunks, bcastArithChunk[T], addr job)
+      return
   var idx = newSeq[int](rank)
   var aOff = 0
   var bOff = 0
@@ -607,11 +761,31 @@ proc matMul2DKernel[T](A, B, C: ptr UncheckedArray[T],
                        aBase, bBase, cBase, M, N, K: int) =
   for m in 0..<M:
     let cRow = cBase + m * N
+    for n in 0..<N: C[cRow + n] = T(0)
     for k in 0..<K:
       let av = A[aBase + m * K + k]
       let bRow = bBase + k * N
       for n in 0..<N:
-        C[cRow + n] += av * B[bRow + n]
+        C[cRow + n] = C[cRow + n] + av * B[bRow + n]
+
+when defined(macosx) and not defined(tractNoAmx):
+  type
+    MatMulBatchJob = object
+      ap, bp, op: ptr UncheckedArray[float32]
+      aOffs, bOffs: ptr UncheckedArray[int]
+      M, N, K, oSize, batchCount: int
+
+  proc matMulBatchChunk(arg: pointer, chunk, nChunks: int) {.nimcall, gcsafe.} =
+    let j = cast[ptr MatMulBatchJob](arg)
+    amxSetBlasSingleThread()
+    let bi0 = (chunk * j.batchCount) div nChunks
+    let bi1 = ((chunk + 1) * j.batchCount) div nChunks
+    for bi in bi0 ..< bi1:
+      amxSgemmRowMajor(j.M, j.N, j.K,
+                       addr j.ap[j.aOffs[bi]], addr j.bp[j.bOffs[bi]],
+                       addr j.op[bi * j.oSize])
+
+
 
 proc matMulAll[T](a, b, outp: Tensor, M, N, K: int, aWasVec, bWasVec: bool) =
   let aDims = a.shape
@@ -637,6 +811,40 @@ proc matMulAll[T](a, b, outp: Tensor, M, N, K: int, aWasVec, bWasVec: bool) =
   let bp = cast[ptr UncheckedArray[T]](addr b.data[0])
   let op64 = cast[ptr UncheckedArray[T]](addr outp.data[0])
   let rank = outBatch.len
+  when defined(macosx) and not defined(tractNoAmx):
+    when T is float32:
+      block:
+        var aOffs = newSeq[int](batchCount)
+        var bOffs = newSeq[int](batchCount)
+        var aBatchOff = 0
+        var bBatchOff = 0
+        var bIdx = newSeq[int](rank)
+        for bi in 0..<batchCount:
+          aOffs[bi] = aBatchOff * aSize
+          bOffs[bi] = bBatchOff * bSize
+          for ax in countdown(rank - 1, 0):
+            inc bIdx[ax]
+            aBatchOff += aStr[ax]
+            bBatchOff += bStr[ax]
+            if bIdx[ax] < outBatch[ax]: break
+            let over = bIdx[ax]
+            bIdx[ax] = 0
+            aBatchOff -= over * aStr[ax]
+            bBatchOff -= over * bStr[ax]
+        if batchCount > 1 and amxAvailable() and threadCount() > 1 and
+           int64(M) * int64(N) * int64(K) >= 131_072:
+          var job = MatMulBatchJob(ap: ap, bp: bp, op: op64,
+                                   aOffs: cast[ptr UncheckedArray[int]](addr aOffs[0]),
+                                   bOffs: cast[ptr UncheckedArray[int]](addr bOffs[0]),
+                                   M: M, N: N, K: K, oSize: oSize,
+                                   batchCount: batchCount)
+          parallelFor(min(batchCount, threadCount() * 2),
+                      matMulBatchChunk, addr job)
+        else:
+          for bi in 0..<batchCount:
+            amxSgemmRowMajor(M, N, K, addr ap[aOffs[bi]], addr bp[bOffs[bi]],
+                             addr op64[bi * oSize])
+        return
   var idx = newSeq[int](rank)
   var aBatchOff = 0
   var bBatchOff = 0
@@ -714,6 +922,27 @@ proc evalGemm*(op: Op, inputs: openArray[Tensor]): Tensor =
   if hasC: cStr = broadcastStrides(c.shape, [M, N])
   let alpha = float64(op.alpha)
   let beta = float64(op.beta)
+  when defined(macosx) and not defined(tractNoAmx):
+    if dt == dtF32:
+      let ap = cast[ptr UncheckedArray[float32]](addr a.data[0])
+      let bp = cast[ptr UncheckedArray[float32]](addr b.data[0])
+      let dp = cast[ptr UncheckedArray[float32]](addr outp.data[0])
+      if hasC and cStr[0] == N and cStr[1] == 1:
+        let cp = cast[ptr UncheckedArray[float32]](addr c.data[0])
+        copyMem(dp, cp, M * N * sizeof(float32))
+        amxSgemmRowMajor(M, N, K, ap, bp, dp, op.transA, op.transB,
+                         float32(alpha), float32(beta))
+      else:
+        amxSgemmRowMajor(M, N, K, ap, bp, dp, op.transA, op.transB,
+                         float32(alpha), 0.0'f32)
+        if hasC:
+          let cp = cast[ptr UncheckedArray[float32]](addr c.data[0])
+          for i in 0 ..< M:
+            for j in 0 ..< N:
+              dp[i * N + j] = dp[i * N + j] + float32(beta) * cp[i * cStr[0] + j * cStr[1]]
+      if outDt != dt:
+        return outp.convertTo(outDt)
+      return outp
   withNumericType(dt):
     let ap = cast[ptr UncheckedArray[Elem]](addr a.data[0])
     let bp = cast[ptr UncheckedArray[Elem]](addr b.data[0])

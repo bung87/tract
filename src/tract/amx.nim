@@ -22,6 +22,7 @@ when defined(macosx):
   const
     CblasRowMajor = 101
     CblasNoTrans = 111
+    CblasTrans = 112
     AmxColSplitHw = 256
     AmxMinWork = 262_144  # MACs per launch threshold for outer parallel GEMM
 
@@ -192,5 +193,193 @@ when defined(macosx):
       of 1: amxConv1x1Gemm[1, false](xp, wp, bp, outp, sp, N, IC, OC, HW, lo, hi)
       of 2: amxConv1x1Gemm[2, false](xp, wp, bp, outp, sp, N, IC, OC, HW, lo, hi)
       else: amxConv1x1Gemm[0, false](xp, wp, bp, outp, sp, N, IC, OC, HW, lo, hi)
+
+  type
+    AmxConv1dJob = object
+      xp, wp, bp, outp, sp: ptr UncheckedArray[float32]
+      N, IC, OC, KW, K, LIn, LOut: int
+      sw, dw, pbW, chunkOW, nColChunks: int
+      act: int
+      add: bool
+      lo, hi: float32
+
+  var tlsIm2colBuf {.threadvar.}: pointer
+  var tlsIm2colCap {.threadvar.}: int
+  var tlsConvOutBuf {.threadvar.}: pointer
+  var tlsConvOutCap {.threadvar.}: int
+
+  proc amxConv1dChunk[ACT: static int; ADD: static bool](
+      arg: pointer, chunk, nChunks: int) {.nimcall, gcsafe.} =
+    let j = cast[ptr AmxConv1dJob](arg)
+    let n = chunk div j.nColChunks
+    let c = chunk mod j.nColChunks
+    let ow0 = c * j.chunkOW
+    let ow1 = min(j.LOut, ow0 + j.chunkOW)
+    let curOW = ow1 - ow0
+    if curOW <= 0: return
+
+    setThreadLocalBlas(gBlasSetThreading, 1)
+
+    let needColFloats = j.K * curOW
+    let needOutFloats = j.OC * curOW
+    if tlsIm2colCap < needColFloats:
+      if tlsIm2colBuf != nil: dealloc(tlsIm2colBuf)
+      tlsIm2colBuf = alloc(needColFloats * sizeof(float32))
+      tlsIm2colCap = needColFloats
+    if tlsConvOutCap < needOutFloats:
+      if tlsConvOutBuf != nil: dealloc(tlsConvOutBuf)
+      tlsConvOutBuf = alloc(needOutFloats * sizeof(float32))
+      tlsConvOutCap = needOutFloats
+
+    let colP = cast[ptr UncheckedArray[float32]](tlsIm2colBuf)
+    let tmpP = cast[ptr UncheckedArray[float32]](tlsConvOutBuf)
+    let K = j.K
+    let sw = j.sw
+    let dw = j.dw
+    let LIn = j.LIn
+    let LOut = j.LOut
+
+    for ic in 0 ..< j.IC:
+      let xChanBase = (n * j.IC + ic) * LIn
+      for kw in 0 ..< j.KW:
+        let kIdx = ic * j.KW + kw
+        let dstRow = kIdx * curOW
+        let pBase = ow0 * sw + kw * dw - j.pbW
+        var jLo = 0
+        if pBase < 0:
+          jLo = (-pBase + sw - 1) div sw
+          if jLo > curOW: jLo = curOW
+        var jHi = curOW
+        let lastP = pBase + (curOW - 1) * sw
+        if lastP >= LIn:
+          let rem = LIn - 1 - pBase
+          if rem < 0:
+            jHi = jLo
+          else:
+            jHi = min(curOW, int(rem div sw) + 1)
+            if jHi < jLo: jHi = jLo
+        if jLo > 0:
+          zeroMem(addr colP[dstRow], jLo * sizeof(float32))
+        if jHi < curOW:
+          zeroMem(addr colP[dstRow + jHi], (curOW - jHi) * sizeof(float32))
+        if jHi > jLo:
+          let srcIdx = xChanBase + pBase + jLo * sw
+          if sw == 1:
+            copyMem(addr colP[dstRow + jLo], unsafeAddr j.xp[srcIdx],
+                    (jHi - jLo) * sizeof(float32))
+          else:
+            var xi = srcIdx
+            for jj in jLo ..< jHi:
+              colP[dstRow + jj] = j.xp[xi]
+              xi += sw
+
+    cblasSgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans,
+               cint(j.OC), cint(curOW), cint(K), 1.0,
+               j.wp, cint(K), colP, cint(curOW), 0.0,
+               tmpP, cint(curOW))
+
+    let lo = j.lo
+    let hi = j.hi
+    for oc in 0 ..< j.OC:
+      let rowOut = (n * j.OC + oc) * LOut + ow0
+      let srcRow = oc * curOW
+      let b = if j.bp != nil: j.bp[oc] else: 0.0'f32
+      when ACT == 0 and not ADD:
+        if j.bp == nil:
+          copyMem(addr j.outp[rowOut], unsafeAddr tmpP[srcRow], curOW * sizeof(float32))
+          continue
+        for jj in 0 ..< curOW:
+          j.outp[rowOut + jj] = tmpP[srcRow + jj] + b
+      else:
+        for jj in 0 ..< curOW:
+          var v = tmpP[srcRow + jj] + b
+          when ADD:
+            v = v + j.sp[rowOut + jj]
+          when ACT == 1:
+            if v < 0.0'f32: v = 0.0'f32
+          elif ACT == 2:
+            if v < lo: v = lo
+            elif v > hi: v = hi
+          j.outp[rowOut + jj] = v
+
+  proc amxConv1dDispatch*(xp, wp, bp, outp, sp: ptr UncheckedArray[float32],
+                          N, IC, OC, LIn, LOut, KW, sw, dw, pbW: int,
+                          act: int, add: bool, lo, hi: float32) =
+    ## Group-1 1D convolution [N, IC, LIn] -> [N, OC, LOut] via chunked parallel
+    ## im2col ([K, chunkOW] patches) + thread-local single-threaded cblas_sgemm.
+    ## Only slices along output time are parallelized so long time axes stay
+    ## inside cache-friendly im2col buffers instead of materialising 100M+ floats.
+    let K = IC * KW
+    let nt = max(1, threadCount())
+    # ~2M float32 im2col elements per chunk (about 8MB per worker)
+    var chunkOW = max(64, 2_000_000 div max(1, K))
+    chunkOW = (chunkOW div 32) * 32
+    if chunkOW < 32: chunkOW = 32
+    if chunkOW > LOut: chunkOW = LOut
+    var nColChunks = max(1, (LOut + chunkOW - 1) div chunkOW)
+    let minChunks = min(N * nt * 2, N * LOut)
+    if nColChunks < minChunks:
+      let targetOW = max(32, LOut div max(1, minChunks div N))
+      chunkOW = min(chunkOW, targetOW)
+      nColChunks = max(1, (LOut + chunkOW - 1) div chunkOW)
+
+    var job = AmxConv1dJob(
+      xp: xp, wp: wp, bp: bp, outp: outp, sp: sp,
+      N: N, IC: IC, OC: OC, KW: KW, K: K, LIn: LIn, LOut: LOut,
+      sw: sw, dw: dw, pbW: pbW, chunkOW: chunkOW, nColChunks: nColChunks,
+      act: act, add: add, lo: lo, hi: hi)
+    let tasks = N * nColChunks
+    if tasks > 1:
+      if add:
+        case act
+        of 1: parallelFor(tasks, amxConv1dChunk[1, true], addr job)
+        of 2: parallelFor(tasks, amxConv1dChunk[2, true], addr job)
+        else: parallelFor(tasks, amxConv1dChunk[0, true], addr job)
+      else:
+        case act
+        of 1: parallelFor(tasks, amxConv1dChunk[1, false], addr job)
+        of 2: parallelFor(tasks, amxConv1dChunk[2, false], addr job)
+        else: parallelFor(tasks, amxConv1dChunk[0, false], addr job)
+    else:
+      if add:
+        case act
+        of 1: amxConv1dChunk[1, true](addr job, 0, 1)
+        of 2: amxConv1dChunk[2, true](addr job, 0, 1)
+        else: amxConv1dChunk[0, true](addr job, 0, 1)
+      else:
+        case act
+        of 1: amxConv1dChunk[1, false](addr job, 0, 1)
+        of 2: amxConv1dChunk[2, false](addr job, 0, 1)
+        else: amxConv1dChunk[0, false](addr job, 0, 1)
+
+  proc cblasSgemv(order: cint, trans: cint, m, n: cint,
+                  alpha: cfloat, a: pointer, lda: cint, x: pointer, incx: cint,
+                  beta: cfloat, y: pointer, incy: cint)
+      {.importc: "cblas_sgemv", header: "<Accelerate/Accelerate.h>".}
+
+  proc amxSetBlasSingleThread*() {.inline, gcsafe.} =
+    ## Restrict subsequent thread-local BLAS calls to one thread (for use inside
+    ## outer parallelFor workers to avoid nested BLAS thread pools).
+    setThreadLocalBlas(gBlasSetThreading, 1)
+
+  proc amxRestoreBlasDefault*() {.inline, gcsafe.} =
+    ## Restore Accelerate's default threading for this thread.
+    setThreadLocalBlas(gBlasSetThreading, 0)
+
+  proc amxSgemmRowMajor*(m, n, k: int, a, b, c: pointer,
+                         transA = false, transB = false,
+                         alpha = 1.0'f32, beta = 0.0'f32) {.inline, gcsafe.} =
+    let ta = if transA: CblasTrans else: CblasNoTrans
+    let tb = if transB: CblasTrans else: CblasNoTrans
+    let lda = if transA: m else: k
+    let ldb = if transB: k else: n
+    cblasSgemm(CblasRowMajor, cint(ta), cint(tb), cint(m), cint(n), cint(k),
+               cfloat(alpha), a, cint(lda), b, cint(ldb),
+               cfloat(beta), c, cint(n))
+
+  proc amxSgemvRowMajor*(m, n: int, a, x, y: pointer) {.inline, gcsafe.} =
+    ## y (len m) = A (m x n row-major) * x (len n), overwriting y.
+    cblasSgemv(CblasRowMajor, CblasNoTrans, cint(m), cint(n),
+               1.0, a, cint(n), x, 1, 0.0, y, 1)
 
   proc amxAvailable*(): bool = gBlasSetThreading != nil

@@ -1,6 +1,8 @@
 ## CPU kernel for ONNX LSTM (forward, reverse and bidirectional).
 import std/math
 import errors, dtype, tensor, op, eval_math, eval_array
+when defined(macosx) and not defined(tractNoAmx):
+  import amx
 
 {.push boundChecks: off, overflowChecks: off, rangeChecks: off.}
 
@@ -70,6 +72,10 @@ proc evalLSTM*(op: Op, inputs: openArray[Tensor], nOutputs: int): seq[Tensor] =
   gemmOp.beta = 1.0'f32
   gemmOp.transB = true
 
+  when defined(macosx) and not defined(tractNoAmx):
+    amxSetBlasSingleThread()
+    defer: amxRestoreBlasDefault()
+
   let wVals = toSeq[float32](wT)
   let rP = cast[ptr UncheckedArray[float32]](addr rT.data[0])
   let bValsAll = if hasB: toSeq[float32](bT) else: @[]
@@ -103,12 +109,20 @@ proc evalLSTM*(op: Op, inputs: openArray[Tensor], nOutputs: int): seq[Tensor] =
           continue
         let hBase = b * H
         let preBase = (t * batch + b) * 4 * H
-        for g in 0 ..< 4 * H:
-          var acc = preP[preBase + g] + bias[g]
-          let rRow = d * 4 * H * H + g * H
-          for k in 0 ..< H:
-            acc += h[hBase + k] * rP[rRow + k]
-          gates[g] = acc
+        when defined(macosx) and not defined(tractNoAmx):
+          amxSgemvRowMajor(4 * H, H,
+                           cast[pointer](cast[uint](addr rT.data[0]) +
+                                         uint(d * 4 * H * H * sizeof(float32))),
+                           addr h[hBase], addr gates[0])
+          for g in 0 ..< 4 * H:
+            gates[g] = gates[g] + preP[preBase + g] + bias[g]
+        else:
+          for g in 0 ..< 4 * H:
+            var acc = preP[preBase + g] + bias[g]
+            let rRow = d * 4 * H * H + g * H
+            for k in 0 ..< H:
+              acc += h[hBase + k] * rP[rRow + k]
+            gates[g] = acc
         let outBase = ((t * numDir + d) * batch + b) * H
         for hh in 0 ..< H:
           let ig = 1.0'f32 / (1.0'f32 + exp(-gates[hh]))

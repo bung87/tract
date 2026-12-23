@@ -1030,6 +1030,15 @@ proc evalConv*(op: Op, inputs: openArray[Tensor]): Tensor =
     let lo = Elem(op.fusedActMin)
     let hi = Elem(op.fusedActMax)
     if spatial == 1:
+      when defined(macosx) and not defined(tractNoAmx):
+        when Elem is float32:
+          if group == 1:
+            amxConv1dDispatch(xp, wp, bp, op64, sp, x.shape[0], IC, OC,
+                              x.shape[2], outShape[2], kernel[0],
+                              spec.strides[0], spec.dilations[0], spec.padB[0],
+                              act, hasSkip, lo, hi)
+            if outDt != dt: return outp.convertTo(outDt)
+            return outp
       # 1D convolution as a height-1 2D convolution: identical contiguous layout,
       # reuses the fast 1x1 and im2col+GEMM kernels instead of generic N-D loops.
       let x2 = @[x.shape[0], IC, 1, x.shape[2]]
@@ -1053,6 +1062,60 @@ proc evalConv*(op: Op, inputs: openArray[Tensor]): Tensor =
 # ---------------------------------------------------------------------------
 # Transposed convolution
 # ---------------------------------------------------------------------------
+
+type
+  ConvTrans1dJob[T] = object
+    xp, wp, bp, outp: ptr UncheckedArray[T]
+    offsets: ptr UncheckedArray[int]
+    N, OC, OCg, ICg, group, LIn, LOut, KW, dil, stride, pbW: int
+
+proc convTrans1dChunk[T](arg: pointer, chunk, nChunks: int) {.nimcall, gcsafe.} =
+  let j = cast[ptr ConvTrans1dJob[T]](arg)
+  let totalPlanes = j.N * j.OC
+  let pStart = (chunk * totalPlanes) div nChunks
+  let pEnd = ((chunk + 1) * totalPlanes) div nChunks
+  let LOut = j.LOut
+  let LIn = j.LIn
+  let KW = j.KW
+  let OCg = j.OCg
+  let ICg = j.ICg
+  for pIdx in pStart ..< pEnd:
+    let n = pIdx div j.OC
+    let oc = pIdx mod j.OC
+    let g = oc div OCg
+    let ocInG = oc mod OCg
+    let outBase = (n * j.OC + oc) * LOut
+    let b = if j.bp != nil: j.bp[oc] else: T(0)
+    for i in 0 ..< LOut: j.outp[outBase + i] = b
+    let icStart = g * ICg
+    let icEnd = icStart + ICg
+    let dil = j.dil
+    let stride = j.stride
+    let pbW = j.pbW
+    for ic in icStart ..< icEnd:
+      let xBase = (n * (j.group * ICg) + ic) * LIn
+      let wBase = (ic * OCg + ocInG) * KW
+      if dil == 1:
+        for i in 0 ..< LIn:
+          let xv = j.xp[xBase + i]
+          if xv == T(0): continue
+          let outStart = i * stride - pbW
+          var kLo = 0
+          if outStart < 0: kLo = -outStart
+          var kHi = KW
+          if outStart + KW > LOut: kHi = max(0, LOut - outStart)
+          if kHi > kLo:
+            for k in kLo ..< kHi:
+              j.outp[outBase + outStart + k] = j.outp[outBase + outStart + k] + xv * j.wp[wBase + k]
+      else:
+        for i in 0 ..< LIn:
+          let xv = j.xp[xBase + i]
+          if xv == T(0): continue
+          let offRow = i * KW
+          for k in 0 ..< KW:
+            let off = j.offsets[offRow + k]
+            if off >= 0:
+              j.outp[outBase + off] = j.outp[outBase + off] + xv * j.wp[wBase + k]
 
 proc evalConvTranspose*(op: Op, inputs: openArray[Tensor]): Tensor =
   let x0 = inputs[0]
@@ -1132,6 +1195,26 @@ proc evalConvTranspose*(op: Op, inputs: openArray[Tensor]): Tensor =
     let wp = cast[ptr UncheckedArray[Elem]](addr w.data[0])
     let bp = if hasBias: cast[ptr UncheckedArray[Elem]](addr bias.data[0]) else: nil
     let op64 = cast[ptr UncheckedArray[Elem]](addr outp.data[0])
+    if spatial == 1:
+      var offsets = newSeq[int](inSpNum * kNum)
+      for i in 0 ..< inSpNum:
+        for k in 0 ..< kNum:
+          let p = i * strides[0] - padB[0] + k * dilations[0]
+          offsets[i * kNum + k] = if p >= 0 and p < outSpNum: p else: -1
+      var job = ConvTrans1dJob[Elem](
+        xp: xp, wp: wp, bp: bp, outp: op64,
+        offsets: cast[ptr UncheckedArray[int]](addr offsets[0]),
+        N: N, OC: OC, OCg: OCg, ICg: ICg, group: group,
+        LIn: inSpNum, LOut: outSpNum, KW: kNum, dil: dilations[0], stride: strides[0], pbW: padB[0])
+      let nt = max(1, threadCount())
+      let nChunks = min(N * OC, nt * 4)
+      if nChunks > 1:
+        parallelFor(nChunks, convTrans1dChunk[Elem], addr job)
+      else:
+        convTrans1dChunk[Elem](addr job, 0, 1)
+      if outDt != dt:
+        return outp.convertTo(outDt)
+      return outp
     for n in 0..<N:
       for oc in 0..<OC:
         let b = if hasBias: bp[oc] else: Elem(0)
@@ -1467,6 +1550,35 @@ proc evalLayerNorm*(op: Op, inputs: openArray[Tensor]): Tensor =
     return outp.convertTo(x0.dtype)
   outp
 
+type
+  InstanceNormJob[T] = object
+    xp, dp, sp, bp: ptr UncheckedArray[T]
+    C, spNum, totalPlanes: int
+    eps: float64
+
+proc instanceNormChunk[T](arg: pointer, chunk, nChunks: int) {.nimcall, gcsafe.} =
+  let j = cast[ptr InstanceNormJob[T]](arg)
+  let t0 = (chunk * j.totalPlanes) div nChunks
+  let t1 = ((chunk + 1) * j.totalPlanes) div nChunks
+  let C = j.C
+  let spNum = j.spNum
+  for nc in t0 ..< t1:
+    let c = nc mod C
+    let base = nc * spNum
+    var mean = 0.0
+    for i in 0 ..< spNum: mean += float64(j.xp[base + i])
+    mean /= float64(spNum)
+    var variance = 0.0
+    for i in 0 ..< spNum:
+      let d = float64(j.xp[base + i]) - mean
+      variance += d * d
+    variance /= float64(spNum)
+    let inv = 1.0 / sqrt(variance + j.eps)
+    let sc = float64(j.sp[c])
+    let sh = float64(j.bp[c])
+    for i in 0 ..< spNum:
+      j.dp[base + i] = T((float64(j.xp[base + i]) - mean) * inv * sc + sh)
+
 proc evalInstanceNorm*(op: Op, inputs: openArray[Tensor]): Tensor =
   let x0 = inputs[0]
   var dt = x0.dtype
@@ -1490,22 +1602,31 @@ proc evalInstanceNorm*(op: Op, inputs: openArray[Tensor]): Tensor =
     let dp = cast[ptr UncheckedArray[Elem]](addr outp.data[0])
     let sp = cast[ptr UncheckedArray[Elem]](addr scale.data[0])
     let bp = cast[ptr UncheckedArray[Elem]](addr bias.data[0])
-    for n in 0 ..< N:
-      for c in 0 ..< C:
-        let base = (n * C + c) * spNum
-        var mean = 0.0
-        for i in 0 ..< spNum: mean += float64(xp[base + i])
-        mean /= float64(spNum)
-        var variance = 0.0
-        for i in 0 ..< spNum:
-          let d = float64(xp[base + i]) - mean
-          variance += d * d
-        variance /= float64(spNum)
-        let inv = 1.0 / sqrt(variance + eps)
-        let sc = float64(sp[c])
-        let sh = float64(bp[c])
-        for i in 0 ..< spNum:
-          dp[base + i] = Elem((float64(xp[base + i]) - mean) * inv * sc + sh)
+    if N * C * spNum >= 262_144 and threadCount() > 1:
+      var job = InstanceNormJob[Elem](xp: xp, dp: dp, sp: sp, bp: bp, C: C,
+                                     spNum: spNum, totalPlanes: N * C, eps: eps)
+      let nChunks = min(N * C, threadCount() * 4)
+      if nChunks > 1:
+        parallelFor(nChunks, instanceNormChunk[Elem], addr job)
+      else:
+        instanceNormChunk[Elem](addr job, 0, 1)
+    else:
+      for n in 0 ..< N:
+        for c in 0 ..< C:
+          let base = (n * C + c) * spNum
+          var mean = 0.0
+          for i in 0 ..< spNum: mean += float64(xp[base + i])
+          mean /= float64(spNum)
+          var variance = 0.0
+          for i in 0 ..< spNum:
+            let d = float64(xp[base + i]) - mean
+            variance += d * d
+          variance /= float64(spNum)
+          let inv = 1.0 / sqrt(variance + eps)
+          let sc = float64(sp[c])
+          let sh = float64(bp[c])
+          for i in 0 ..< spNum:
+            dp[base + i] = Elem((float64(xp[base + i]) - mean) * inv * sc + sh)
   if x0.dtype != dt:
     return outp.convertTo(x0.dtype)
   outp

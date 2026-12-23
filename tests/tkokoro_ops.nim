@@ -1,5 +1,5 @@
 ## Tests for operators and 1D conv lowering added for Kokoro TTS support.
-import std/[math]
+import std/[math, sequtils]
 import tract
 
 proc closeSeq(a, b: seq[float32], tol: float64 = 1e-4) =
@@ -214,3 +214,87 @@ block:
   doAssert toSeq[int64](outT) == @[15'i64]
 
 echo "kokoro ops tests passed"
+
+# --- Parallel broadcast binary & scalar Pow ---------------------------------
+block:
+  const N = 300_000  # above parallel threshold
+  let a = fromSlice([N], newSeqWith(N, 0.5'f32))
+  let m = newModel()
+  let aE = m.addInput("a", parseFact($N & ",f32"))
+  let bE = m.addInput("b", parseFact("1,f32"))
+  let powOp = newOp(okPow)
+  let pE = m.addNode(powOp, [aE, bE], 1, "pow")
+  let mulOp = newOp(okMul)
+  let cE = m.addInput("c", parseFact($N & ",f32"))
+  let mE = m.addNode(mulOp, [aE, cE], 1, "mul")
+  m.addOutput(pE, "p")
+  m.addOutput(mE, "m")
+  m.inferModelFacts()
+  let cArr = newSeqWith(N, 2.0'f32)
+  let outT = runModel(m, [a, scalarF32(2.0), fromSlice([N], cArr)])
+  let pVals = toSeq[float32](outT[0])
+  let mVals = toSeq[float32](outT[1])
+  for i in [0, 12345, N div 2, N - 1]:
+    doAssert abs(pVals[i] - 0.25'f32) < 1e-6
+    doAssert abs(mVals[i] - 1.0'f32) < 1e-6
+
+  # Broadcast along channel axis: [2, C, L] * [1, C, 1] with large numel
+  const C = 96
+  const L2 = 1500  # 2 * 96 * 1500 = 288000 > 262144
+  let big = fromSlice([2, C, L2], newSeqWith(2 * C * L2, 1.5'f32))
+  let chScale = fromSlice([1, C, 1], newSeqWith(C, 0.5'f32))
+  let mb = newModel()
+  let bi1 = mb.addInput("x", parseFact("2,96,1500,f32"))
+  let bi2 = mb.addInput("s", parseFact("1,96,1,f32"))
+  let bmE = mb.addNode(newOp(okMul), [bi1, bi2], 1, "bcast_mul")
+  mb.addOutput(bmE, "y")
+  mb.inferModelFacts()
+  let by = toSeq[float32](runModel(mb, [big, chScale])[0])
+  doAssert by.len == 2 * C * L2
+  doAssert abs(by[0] - 0.75'f32) < 1e-6
+  doAssert abs(by[C * L2 + 17] - 0.75'f32) < 1e-6
+  doAssert abs(by[by.len - 1] - 0.75'f32) < 1e-6
+
+# --- 1D ConvTranspose (stride, dilation, and grouped) -----------------------
+block:
+  # Reference naive ConvTranspose computed in pure Nim on small tensors
+  let m = newModel()
+  let xE = m.addInput("x", parseFact("1,4,20,f32"))
+  # weight [IC=4, OCg=2, K=3] -> group=2 => OC=4, ICg=2
+  var wData = newSeq[float32](4 * 2 * 3)
+  for i in 0 ..< wData.len: wData[i] = float32((i mod 11) - 5) * 0.05'f32
+  let wE = m.addConst(fromSlice([4, 2, 3], wData), "w")
+  let bE = m.addConst(fromSlice([4], @[0.01'f32, -0.02, 0.03, -0.04]), "b")
+  let op = newOp(okConvTranspose)
+  op.group = 2
+  op.strides = @[2]
+  op.pads = @[1, 1]
+  op.dilations = @[2]
+  let yE = m.addNode(op, [xE, wE, bE], 1, "ct1d")
+  m.addOutput(yE, "y")
+  m.inferModelFacts()
+  var xData = newSeq[float32](4 * 20)
+  for i in 0 ..< xData.len: xData[i] = float32((i mod 13) - 6) * 0.1'f32
+  let y = toSeq[float32](runModel(m, [fromSlice([1, 4, 20], xData)])[0])
+
+  # Compute expected LOut = (20-1)*2 + (2*2+1) - 2 = 39
+  let LIn = 20
+  let LOut = (LIn - 1) * 2 + 5 - 2
+  doAssert y.len == 1 * 4 * LOut
+  var expected = newSeq[float32](4 * LOut)
+  let biasV = [0.01'f32, -0.02, 0.03, -0.04]
+  for oc in 0 ..< 4:
+    for t in 0 ..< LOut: expected[oc * LOut + t] = biasV[oc]
+  for g in 0 ..< 2:
+    for ic0 in 0 ..< 2:
+      let ic = g * 2 + ic0
+      for i in 0 ..< LIn:
+        let xv = xData[ic * LIn + i]
+        for k in 0 ..< 3:
+          let p = i * 2 - 1 + k * 2
+          if p < 0 or p >= LOut: continue
+          for oc0 in 0 ..< 2:
+            let oc = g * 2 + oc0
+            let wv = wData[(ic * 2 + oc0) * 3 + k]
+            expected[oc * LOut + p] = expected[oc * LOut + p] + xv * wv
+  closeSeq(y, expected, 1e-5)
