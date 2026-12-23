@@ -190,13 +190,32 @@ The CPU runtime is tuned for convolution-heavy vision models (build with
   consumer finishes and reuses a flat slot table; global average pooling
   uses independent vector accumulators.
 
-On MobileNetV2 (`grace_hopper`, f32, release build, Apple M1) `tract bench`
-(`--runs 50 --warmup 10`) with the AMX backend measures min ~4.9 ms / median
-~5.0 ms single-thread (~195 runs/s) and min ~3.33 ms / median ~3.45–3.55 ms on
-4 performance-core threads (~270–285 runs/s), compared with ~15.5 ms
-single-thread for ONNX Runtime on the same machine. The portable pure-Nim
-kernels (`-d:tractNoAmx`) measure ~11.9 ms / ~12.0 ms (1 thread) and ~3.8 ms /
-~3.9 ms (4 threads).
+Cross-engine end-to-end comparison on MobileNetV2 (`mobilenetv2-7.onnx`,
+f32, full graph optimizations enabled, Apple M1, measured back-to-back in
+one session):
+
+| Engine / configuration | min (ms) | median (ms) | Speedup vs ORT 1-thread median |
+|---|---:|---:|---:|
+| **tract (Nim, AMX), 4 performance threads (default)** | **3.34** | **3.48** | **4.37×** |
+| **tract (Nim, AMX), 1 thread (`--threads 1`)** | **4.90** | **4.97** | **3.06×** |
+| tract (Nim, pure-Nim kernels `-d:tractNoAmx`), 4 threads | 3.83 | 4.17 | 3.65× |
+| tract (Nim, pure-Nim kernels `-d:tractNoAmx`), 1 thread | 11.86 | 11.95 | 1.27× |
+| ONNX Runtime 1.32 (`CPUExecutionProvider`), 4 threads | 5.14 | 5.27 | 2.89× |
+| ONNX Runtime 1.32, default threads (`intra_op = 0`) | 5.13 | 5.49 | 2.77× |
+| ONNX Runtime 1.32, 1 thread | 15.04 | 15.22 | 1.00× |
+| Rust tract 0.23.12 `-O` (single thread, see notes) | — | 15.91 (mean/run) | 0.96× |
+
+Measurement notes:
+
+- tract: `tract bench --runs 50 --warmup 10` (release build; AMX is enabled by
+  default on macOS). The default worker count uses performance cores only.
+- ONNX Runtime: `GraphOptimizationLevel.ORT_ENABLE_ALL`, 10 warmup + 50 timed
+  runs, `intra_op_num_threads = inter_op_num_threads = N` (0 = library default,
+  which spreads across efficiency cores and is slightly slower than 4 threads).
+- Rust tract: `tract -O <model> bench -R --max-time 2000` (126 runs). The
+  crates.io binary used here was built without multithread support, so only a
+  single-thread result is listed; it reports per-iteration mean time over
+  random inputs (dense f32 convolution cost is input-value independent).
 
 ## Testing
 
