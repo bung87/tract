@@ -3,6 +3,8 @@
 import std/[math, sequtils]
 import errors, dtype, tensor, op, shapes
 import eval_math, parallel
+when defined(macosx) and not defined(tractNoAmx):
+  import amx
 
 # Let LLVM fuse `acc += w * x` into vector FMA instructions (aarch64 `fmla.4s`).
 {.passC: "-ffp-contract=fast".}
@@ -363,6 +365,10 @@ proc gemv1x1Kernel[T](xp, wp, bp, outp, sp: ptr UncheckedArray[T],
 
 proc conv1x1Kernel[T](xp, wp, bp, outp, sp: ptr UncheckedArray[T],
                       N, IC, OC, HW: int, act: int, add: bool, lo, hi: T) =
+  when defined(macosx) and not defined(tractNoAmx):
+    when T is float32:
+      amx1x1Dispatch(xp, wp, bp, outp, sp, N, IC, OC, HW, act, add, lo, hi)
+      return
   if HW == 1:
     # For N > 1 batches with HW == 1, channels of batch n are contiguous in xp
     # (stride IC per batch row) and weights repeat; handle general N via the

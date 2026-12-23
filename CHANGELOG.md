@@ -3,6 +3,13 @@
 ## Unreleased
 
 - Performance: major CPU convolution speedup.
+  - On macOS, float32 group-1 1x1 convolutions and im2col GEMMs use Accelerate
+    AMX `cblas_sgemm` (`src/tract/amx.nim`) with outer `parallelFor` band
+    splitting, thread-local single-threaded BLAS (`BLASSetThreading`, macOS 15+,
+    dynamically resolved with main-thread fallback) and per-band fused
+    bias/activation/residual epilogue; `-d:tractNoAmx` opts out to pure Nim.
+  - Fixed worker spin hang at pool shutdown when a worker skipped a closed job
+    generation without updating `seenGen`.
   - Vector-FMA (NEON) 4x16 tiled 1x1 convolution kernel, K-unrolled, with
     compile-time specialized activation/residual epilogues.
   - im2col + GEMM path for group-1 convolutions with other kernels, strides,

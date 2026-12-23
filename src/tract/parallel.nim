@@ -105,6 +105,7 @@ when compileOption("threads"):
   proc workerMain(arg: WorkerArg) {.thread.} =
     var seenGen: uint64 = 0
     while true:
+      if gPool.shutdown.load(moRelaxed) != 0: return
       # Fast spin path: wait for the generation in `gate` to advance.
       var spins = 0
       while (gPool.gate.load(moAcquire) shr GenShift) == seenGen:
@@ -143,8 +144,10 @@ when compileOption("threads"):
         # compareExchange wrote the current gate into `g`; loop re-checks it.
 
       if not joined:
-        # Job was already closed (or generation already handled); loop back
-        # and wait for the next generation.
+        # Job was already closed (or generation already handled). Record the
+        # skipped generation so the outer loop waits on a NEW generation and
+        # re-checks `shutdown` (and can sleep on startCond) instead of spinning.
+        seenGen = g shr GenShift
         continue
 
       let fn = gPool.jobFn

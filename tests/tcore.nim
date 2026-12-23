@@ -210,4 +210,35 @@ expectError("unknown runtime"):
 expectError("missing model file"):
   discard loadOnnx("tests/data/does-not-exist.onnx")
 
+when compileOption("threads"):
+  import std/[atomics, os as stdos]
+
+  type PoolCheckCtx = object
+    counts: pointer
+    n: int
+
+  proc poolCountProc(arg: pointer, chunk, nChunks: int) {.nimcall, gcsafe.} =
+    let ctx = cast[ptr PoolCheckCtx](arg)
+    let arr = cast[ptr UncheckedArray[Atomic[int]]](ctx.counts)
+    discard arr[chunk].fetchAdd(1, moRelaxed)
+
+  proc poolNoopProc(arg: pointer, chunk, nChunks: int) {.nimcall, gcsafe.} = discard
+
+  # Thread pool: skipped closed generations (main claims tiny jobs before
+  # workers wake), exact-once chunk execution, sleep/wake and clean shutdown.
+  let prevThreads = threadCount()
+  setThreadCount(4)
+  for round in 0..<3:
+    for it in 0..<2000:
+      let nc = [2, 3, 5, 17][it mod 4]
+      parallelFor(nc, poolNoopProc, nil)
+    var counts = newSeq[Atomic[int]](64)
+    for i in 0..<64: counts[i].store(0)
+    var ctx = PoolCheckCtx(counts: cast[pointer](addr counts[0]), n: 64)
+    parallelFor(64, poolCountProc, addr ctx)
+    for i in 0..<64:
+      doAssert counts[i].load(moRelaxed) == 1, "pool chunk executed wrong number of times"
+    stdos.sleep(2)
+  setThreadCount(prevThreads)
+
 echo "core tests passed"

@@ -165,8 +165,17 @@ The CPU runtime is tuned for convolution-heavy vision models (build with
 - 1x1 convolutions use a 4x16 register-blocked tile kernel that compiles to
   NEON FMA instructions, K-unrolled 4x, with compile-time specialized epilogues
   for none / ReLU / Clip and optional fused residual Add.
+- On macOS (arm64), float32 group-1 1x1 convolutions and im2col patch GEMMs
+  use Apple Accelerate's AMX-backed `cblas_sgemm` (`src/tract/amx.nim`), linking
+  the OS-bundled `Accelerate.framework` (no external package dependency).
+  Outer parallelization runs on our lock-free worker pool with thread-local
+  single-threaded BLAS (`BLASSetThreading`, dynamically resolved on macOS 15+;
+  falls back to main-thread `cblas_sgemm` on older macOS or small jobs). Large
+  spatial maps split along columns (`HW`), small maps along output rows (`OC`),
+  with bias / activation / residual epilogue applied per worker band. Build
+  with `-d:tractNoAmx` to force the pure-Nim kernels on macOS.
 - 1x1 convolutions on 1x1 feature maps (fully-connected / classifier heads)
-  use a K-vectorized GEMV path with four 4-lane accumulators.
+  outside the AMX path use a K-vectorized GEMV path with four 4-lane accumulators.
 - Group-1 convolutions with other kernel sizes, strides, dilations or padding
   are lowered to im2col + the same 1x1 GEMM kernel; depthwise 3x3 convolutions
   use branch-free pad-1 vector kernels for both stride 1 and stride 2.
@@ -182,9 +191,12 @@ The CPU runtime is tuned for convolution-heavy vision models (build with
   uses independent vector accumulators.
 
 On MobileNetV2 (`grace_hopper`, f32, release build, Apple M1) `tract bench`
-measures min ~11.9 ms / median ~12.0 ms single-thread and min ~3.8 ms /
-median ~4.0 ms on 4 performance-core threads (~246–251 runs/s), compared with
-~15.5 ms single-thread for ONNX Runtime on the same machine.
+(`--runs 50 --warmup 10`) with the AMX backend measures min ~4.9 ms / median
+~5.0 ms single-thread (~195 runs/s) and min ~3.33 ms / median ~3.45–3.55 ms on
+4 performance-core threads (~270–285 runs/s), compared with ~15.5 ms
+single-thread for ONNX Runtime on the same machine. The portable pure-Nim
+kernels (`-d:tractNoAmx`) measure ~11.9 ms / ~12.0 ms (1 thread) and ~3.8 ms /
+~3.9 ms (4 threads).
 
 ## Testing
 
