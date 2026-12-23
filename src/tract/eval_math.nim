@@ -2,6 +2,8 @@
 import std/math
 import errors, dtype, tensor, op, shapes
 
+{.push boundChecks: off, overflowChecks: off, rangeChecks: off.}
+
 template withElemType*(dt: DType, body: untyped) =
   ## Instantiates `body` with a concrete `Elem` type matching `dt`.
   case dt
@@ -119,6 +121,38 @@ proc unaryFloatKernel[T: SomeFloat](kind: OpKind, a, outT: Tensor,
   let al = float64(alpha)
   let be = float64(beta)
   let ga = float64(gamma)
+  # Fast, vectorizable paths that stay in T precision for the common
+  # activations (no per-element float64 promotion or branchy dispatch).
+  case kind
+  of okRelu:
+    for i in 0..<n:
+      let v = ap[i]
+      dp[i] = (if v < T(0): T(0) else: v)
+    return
+  of okLeakyRelu:
+    let a32 = T(alpha)
+    for i in 0..<n:
+      let v = ap[i]
+      dp[i] = (if v >= T(0): v else: v * a32)
+    return
+  of okHardSigmoid:
+    let a32 = T(alpha)
+    let b32 = T(beta)
+    for i in 0..<n:
+      var z = a32 * ap[i] + b32
+      if z < T(0): z = T(0)
+      elif z > T(1): z = T(1)
+      dp[i] = z
+    return
+  of okHardSwish:
+    for i in 0..<n:
+      let v = ap[i]
+      var z = v / T(6) + T(0.5)
+      if z < T(0): z = T(0)
+      elif z > T(1): z = T(1)
+      dp[i] = v * z
+    return
+  else: discard
   for i in 0..<n:
     let x = float64(ap[i])
     var z: float64
@@ -271,11 +305,13 @@ proc evalClip*(op: Op, inputs: openArray[Tensor]): Tensor =
   if dt == dtF32:
     let sp = cast[ptr UncheckedArray[float32]](addr a.data[0])
     let dp = cast[ptr UncheckedArray[float32]](addr result.data[0])
+    let lo32 = float32(lo)
+    let hi32 = float32(hi)
     for i in 0..<n:
-      var x = float64(sp[i])
-      if x < lo: x = lo
-      if x > hi: x = hi
-      dp[i] = float32(x)
+      var x = sp[i]
+      if x < lo32: x = lo32
+      if x > hi32: x = hi32
+      dp[i] = x
   elif dt == dtF64:
     let sp = cast[ptr UncheckedArray[float64]](addr a.data[0])
     let dp = cast[ptr UncheckedArray[float64]](addr result.data[0])
@@ -710,3 +746,6 @@ proc evalGemm*(op: Op, inputs: openArray[Tensor]): Tensor =
   if outDt != dt:
     outp = outp.convertTo(outDt)
   outp
+
+
+{.pop.}

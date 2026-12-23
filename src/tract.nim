@@ -4,13 +4,13 @@
 ## This file is both the library entry point (`import tract`) and the `tract`
 ## command line tool.
 import tract/[errors, dtype, dim, tensor, fact, npy, op, shapes, infer,
-             model, optim, runtime, onnx]
+             model, optim, runtime, onnx, parallel]
 
 export errors, dtype, dim, tensor, fact, npy, op, shapes, infer, model,
-       optim, runtime, onnx
+       optim, runtime, onnx, parallel
 
 when isMainModule:
-  import std/[os, strutils, tables, times]
+  import std/[monotimes, os, strutils, tables, times]
 
   const usageText = """tract - Nim port of the tract inference engine
 
@@ -21,6 +21,10 @@ Usage:
               [--raw] [--output out.npy] [--top N]
   tract bench <model.onnx> [<input-file>] [--input name=file]... [--fact spec]
               [--raw] [--runs N] [--warmup N]
+
+Global options:
+  --threads N   number of worker threads (default: performance cores, or
+                TRACT_THREADS env var)
 
 Inputs are loaded from .npy files by default. With `--raw` the file is read as
 raw little-endian bytes matching either the model input fact or `--fact`
@@ -106,7 +110,7 @@ raw little-endian bytes matching either the model input fact or `--fact`
         if eq <= 0: fail("--input expects name=file, got '" & kv & "'")
         named[kv[0 ..< eq]] = kv[eq + 1 .. ^1]
         i += 2
-      elif a in ["--fact", "--output", "-o", "--top", "--runs", "--warmup"]:
+      elif a in ["--fact", "--output", "-o", "--top", "--runs", "--warmup", "--threads"]:
         i += 2  # option with a value; handled by the command itself
       elif a.startsWith("--"):
         i += 1  # boolean flag
@@ -230,9 +234,9 @@ raw little-endian bytes matching either the model input fact or `--fact`
       discard r.run(inputs)
     var times: seq[float64] = @[]
     for i in 0..<runs:
-      let t0 = cpuTime()
+      let t0 = getMonoTime()
       discard r.run(inputs)
-      let dt = (cpuTime() - t0) * 1000.0
+      let dt = (getMonoTime() - t0).inNanoseconds.float64 / 1e6
       times.add dt
     var total = 0.0
     var mn = times[0]
@@ -258,6 +262,18 @@ raw little-endian bytes matching either the model input fact or `--fact`
     if args.len == 0 or args[0] in ["-h", "--help", "help"]:
       stdout.write usageText
       return
+    # --threads / --threads=N is global (applies to every command)
+    for k in 0..<args.len:
+      var val = ""
+      if args[k] == "--threads" and k + 1 < args.len:
+        val = args[k + 1]
+      elif args[k].startsWith("--threads="):
+        val = args[k]["--threads=".len .. ^1]
+      if val.len > 0:
+        try:
+          setThreadCount(parseInt(val))
+        except ValueError:
+          fail("--threads expects a positive integer, got '" & val & "'")
     let cmd = args[0]
     let rest = if args.len > 1: args[1 .. ^1] else: @[]
     try:

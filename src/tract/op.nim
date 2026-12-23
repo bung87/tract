@@ -70,6 +70,13 @@ type
     allowzero*: bool
     hasShapeStart*, hasShapeEnd*: bool
     shapeStart*, shapeEnd*: int
+    ## Activation fused into a Conv epilogue by the optimizer:
+    ## 0 = none, 1 = Relu, 2 = Clip to [fusedActMin, fusedActMax].
+    fusedAct*: uint8
+    fusedActMin*, fusedActMax*: float32
+    ## When true, the Conv also adds an extra input tensor (residual skip)
+    ## appended after the bias input, before applying `fusedAct`.
+    fusedAdd*: bool
 
 proc newOp*(kind: OpKind, name = ""): Op =
   Op(kind: kind, name: name, group: 1, largest: true, sorted: true)

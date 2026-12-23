@@ -4,7 +4,7 @@
 ##  * BatchNormalization folding into the preceding Conv
 ##  * dead code elimination (only nodes reachable from the outputs survive)
 import std/[tables, math]
-import errors, dtype, tensor, op, eval, model
+import errors, dtype, tensor, fact, op, eval, model
 
 # ---------------------------------------------------------------------------
 # Constant folding + identity elimination
@@ -281,6 +281,85 @@ proc pruneModel(m: Model): Model =
     ne.node = remap[e.node]
     result.inputs.add ne
 
+# ---------------------------------------------------------------------------
+# Conv + activation fusion
+# ---------------------------------------------------------------------------
+
+proc constScalarF32(m: Model, e: Edge, v: var float32): bool =
+  if e.node < 0 or e.node >= m.nodes.len: return false
+  let n = m.nodes[e.node]
+  if n.op.kind != okConst or n.op.value.isNil: return false
+  if n.op.value.numel != 1: return false
+  v = float32(n.op.value.toFloats()[0])
+  true
+
+proc fuseActivations(m: Model): bool =
+  ## Absorb a Relu or Clip(const scalar min/max) node into the epilogue of the
+  ## Conv that produces its input, when the Conv output has no other consumer.
+  ## The activation node becomes an Identity and is removed by folding.
+  var uses = initTable[(int, int), int]()
+  for n in m.nodes:
+    for e in n.inputs:
+      if e.node >= 0: uses[(e.node, e.slot)] = uses.getOrDefault((e.node, e.slot), 0) + 1
+  for e in m.outputs:
+    if e.node >= 0: uses[(e.node, e.slot)] = uses.getOrDefault((e.node, e.slot), 0) + 1
+  var consumer = initTable[int, int]()
+  for j, n in m.nodes:
+    for k, e in n.inputs:
+      if e.node >= 0 and k == 0 and uses.getOrDefault((e.node, e.slot), 0) == 1:
+        consumer[e.node] = j
+  for i in 0..<m.nodes.len:
+    let n = m.nodes[i]
+    if n.op.kind != okConv or n.nOutputs != 1 or n.op.fusedAct != 0: continue
+    if uses.getOrDefault((i, 0), 0) != 1: continue
+    if not consumer.hasKey(i): continue
+    let j = consumer[i]
+    let c = m.nodes[j]
+    if c.nOutputs != 1 or c.inputs.len < 1: continue
+    if c.inputs[0].node != i or c.inputs[0].slot != 0: continue
+    if c.op.kind == okAdd and c.inputs.len == 2:
+      var other = absentEdge()
+      if c.inputs[0].node == i and c.inputs[0].slot == 0: other = c.inputs[1]
+      elif c.inputs[1].node == i and c.inputs[1].slot == 0: other = c.inputs[0]
+      if other.node >= 0 and other.node < m.nodes.len and other.node != i and
+         other.slot >= 0 and other.slot < m.nodes[other.node].facts.len and
+         n.facts.len >= 1:
+        let fConv = n.facts[0]
+        let fOther = m.nodes[other.node].facts[other.slot]
+        if fConv.isFullyConcrete and fOther.isFullyConcrete and
+           fConv.dtype == fOther.dtype and
+           fConv.concreteShape == fOther.concreteShape:
+          n.op.fusedAdd = true
+          n.inputs.add other
+          c.op = newOp(okIdentity, c.name)
+          c.inputs = @[Edge(node: i, slot: 0)]
+          result = true
+      continue
+    var act = 0'u8
+    var lo = -Inf.float32
+    var hi = Inf.float32
+    if c.op.kind == okRelu and c.inputs.len == 1:
+      act = 1
+    elif c.op.kind == okClip and c.inputs.len <= 3:
+      var ok = true
+      if c.inputs.len >= 2 and c.inputs[1].node >= 0:
+        var v: float32
+        if constScalarF32(m, c.inputs[1], v): lo = v else: ok = false
+      if c.inputs.len >= 3 and c.inputs[2].node >= 0:
+        var v: float32
+        if constScalarF32(m, c.inputs[2], v): hi = v else: ok = false
+      if ok:
+        # Clip with neither bound is a plain identity; handled with act = 2
+        # using infinite bounds.
+        act = 2
+    if act != 0:
+      n.op.fusedAct = act
+      n.op.fusedActMin = lo
+      n.op.fusedActMax = hi
+      c.op = newOp(okIdentity, c.name)
+      c.inputs = @[Edge(node: i, slot: 0)]
+      result = true
+
 proc optimizeModel*(m: Model): Model =
   ## Run all optimization passes to a fixed point. The input model is not
   ## modified structurally (nodes/ops are replaced on fresh lists).
@@ -297,6 +376,8 @@ proc optimizeModel*(m: Model): Model =
       continue
     if foldBatchNormOnce(result):
       inferModelFacts(result)
+      continue
+    if fuseActivations(result):
       continue
     break
   result = pruneModel(result)

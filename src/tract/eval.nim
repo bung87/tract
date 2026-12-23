@@ -2,7 +2,7 @@
 import errors, dtype, tensor, op
 import eval_math, eval_conv, eval_array, eval_reduce
 
-proc evalOp*(op: Op, inputs: seq[Tensor], nOutputs: int): seq[Tensor] =
+proc evalOp*(op: Op, inputs: openArray[Tensor], nOutputs: int): seq[Tensor] =
   ## Evaluate `op` given its already evaluated inputs. Missing optional inputs
   ## are represented by `nil` entries. Returns one tensor per declared output.
   case op.kind

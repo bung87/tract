@@ -2,6 +2,8 @@
 import std/math
 import errors, dtype, tensor, op, shapes, eval_math, eval_array
 
+{.push boundChecks: off, overflowChecks: off, rangeChecks: off.}
+
 proc evalReduce*(op: Op, inputs: openArray[Tensor]): Tensor =
   let x0 = inputs[0]
   let rank = x0.shape.len
@@ -326,3 +328,6 @@ proc evalDequantizeLinear*(op: Op, inputs: openArray[Tensor]): Tensor =
     let y = (xv - zp) * scaleVals[si]
     let outRaw = fromF64(outDt, y)
     copyMem(addr result.data[i * osz], addr outRaw, osz)
+
+
+{.pop.}

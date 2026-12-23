@@ -139,15 +139,32 @@ proc runModel*(m: Model, inputs: openArray[Tensor]): seq[Tensor] =
   ## Evaluate a model on concrete input tensors.
   check(inputs.len == m.inputs.len, "model expects " & $m.inputs.len &
         " input(s), got " & $inputs.len)
-  var vals = newSeq[seq[Tensor]](m.nodes.len)
+  # Flat value slots (one allocation instead of one seq per node) and a
+  # last-use reference counter per slot: once a value has been consumed by
+  # all its consumers and is not a model output, drop our reference right
+  # away so its buffer can be recycled by the allocator during the run.
+  var slotBase = newSeq[int](m.nodes.len)
+  var totalSlots = 0
   for i, n in m.nodes:
-    vals[i] = newSeq[Tensor](n.nOutputs)
+    slotBase[i] = totalSlots
+    totalSlots += n.nOutputs
+  var vals = newSeq[Tensor](totalSlots)
+  var usesLeft = newSeq[int](totalSlots)
+  for i, n in m.nodes:
     if n.op.kind == okConst:
       check(not n.op.value.isNil, "const node '" & n.name & "' has no value")
-      vals[i][0] = n.op.value
+      vals[slotBase[i]] = n.op.value
+    for e in n.inputs:
+      if e.node >= 0 and e.node < m.nodes.len and e.slot >= 0 and
+         e.slot < m.nodes[e.node].nOutputs:
+        inc usesLeft[slotBase[e.node] + e.slot]
+  for e in m.outputs:
+    if e.node >= 0 and e.node < m.nodes.len and e.slot >= 0 and
+       e.slot < m.nodes[e.node].nOutputs:
+      inc usesLeft[slotBase[e.node] + e.slot]
   for k, e in m.inputs:
     check(e.node >= 0 and e.node < m.nodes.len, "invalid model input edge")
-    check(e.slot >= 0 and e.slot < vals[e.node].len, "invalid model input slot")
+    check(e.slot >= 0 and e.slot < m.nodes[e.node].nOutputs, "invalid model input slot")
     check(inputs[k] != nil, "model input " & $k & " is nil")
     let src = m.nodes[e.node]
     check(src.op.kind == okSource, "model input edge must reference a source node")
@@ -159,24 +176,49 @@ proc runModel*(m: Model, inputs: openArray[Tensor]): seq[Tensor] =
         let want = f.concreteShape
         check(inputs[k].shape == want, "input '" & src.name & "' shape mismatch: expected " &
               $want & ", got " & $inputs[k].shape)
-    vals[e.node][e.slot] = inputs[k]
+    vals[slotBase[e.node] + e.slot] = inputs[k]
+  var insBuf: array[16, Tensor]
   for i, n in m.nodes:
     if n.op.kind in {okSource, okConst}:
       continue
-    var ins = newSeq[Tensor](n.inputs.len)
+    var insHeap: seq[Tensor]
+    if n.inputs.len <= insBuf.len:
+      for k, e in n.inputs:
+        if e.node < 0:
+          insBuf[k] = nil
+        else:
+          check(e.node < m.nodes.len, "invalid edge to node " & $e.node)
+          check(e.slot >= 0 and e.slot < m.nodes[e.node].nOutputs, "invalid edge slot")
+          insBuf[k] = vals[slotBase[e.node] + e.slot]
+    else:
+      insHeap = newSeq[Tensor](n.inputs.len)
+      for k, e in n.inputs:
+        if e.node < 0:
+          insHeap[k] = nil
+        else:
+          check(e.node < m.nodes.len, "invalid edge to node " & $e.node)
+          check(e.slot >= 0 and e.slot < m.nodes[e.node].nOutputs, "invalid edge slot")
+          insHeap[k] = vals[slotBase[e.node] + e.slot]
+    let outs = if n.inputs.len <= insBuf.len:
+                 evalOp(n.op, insBuf[0 ..< n.inputs.len], n.nOutputs)
+               else:
+                 evalOp(n.op, insHeap, n.nOutputs)
+    check(outs.len == n.nOutputs, "node " & $i & " produced wrong output count")
+    for s, t in outs:
+      vals[slotBase[i] + s] = t
     for k, e in n.inputs:
-      if e.node < 0:
-        ins[k] = nil
-      else:
-        check(e.node < m.nodes.len, "invalid edge to node " & $e.node)
-        check(e.slot >= 0 and e.slot < vals[e.node].len, "invalid edge slot")
-        ins[k] = vals[e.node][e.slot]
-    vals[i] = evalOp(n.op, ins, n.nOutputs)
+      if n.inputs.len <= insBuf.len: insBuf[k] = nil
+      else: insHeap[k] = nil
+      if e.node >= 0 and e.slot >= 0:
+        let slot = slotBase[e.node] + e.slot
+        dec usesLeft[slot]
+        if usesLeft[slot] == 0:
+          vals[slot] = nil
   result = newSeq[Tensor](m.outputs.len)
   for k, e in m.outputs:
-    check(e.node >= 0 and e.node < m.nodes.len and e.slot < vals[e.node].len,
+    check(e.node >= 0 and e.node < m.nodes.len and e.slot < m.nodes[e.node].nOutputs,
           "invalid model output edge")
-    result[k] = vals[e.node][e.slot]
+    result[k] = vals[slotBase[e.node] + e.slot]
     check(result[k] != nil, "model output " & $k & " was not produced")
 
 proc `$`*(e: Edge): string =

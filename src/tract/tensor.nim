@@ -61,6 +61,13 @@ proc newTensorZeroed*(dtype: DType, shape: openArray[int]): Tensor =
   else:
     result.data = newSeq[byte](n)
 
+proc newTensorRaw*(dtype: DType, shape: openArray[int]): Tensor =
+  ## Allocation without any initialisation, even in safe builds. Only for
+  ## kernels that are guaranteed to overwrite every output element before it
+  ## is read (e.g. convolution and pooling).
+  result = Tensor(dtype: dtype, shape: @shape)
+  result.data = newSeqUninit[byte](shapeNumel(shape) * dtypeSize(dtype))
+
 proc newTensorUninit*(dtype: DType, shape: openArray[int]): Tensor =
   ## Caller must fill every byte before reading. Elements start zeroed for
   ## safety unless `-d:tractUnsafeUninit` is defined.

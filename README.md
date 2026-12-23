@@ -152,6 +152,40 @@ nimble build
 little-endian bytes whose shape/dtype come from the model input fact or
 `--fact`. Multiple inputs can be given with repeated `--input name=file.npy`.
 
+Global option `--threads N` selects the number of worker threads for any
+command (also configurable via the `TRACT_THREADS` environment variable or
+`setThreadCount` from Nim). By default the worker pool uses the performance
+cores on Apple Silicon (and all detected processors elsewhere).
+
+### Performance
+
+The CPU runtime is tuned for convolution-heavy vision models (build with
+`nimble build -d:release`):
+
+- 1x1 convolutions use a 4x16 register-blocked tile kernel that compiles to
+  NEON FMA instructions, K-unrolled 4x, with compile-time specialized epilogues
+  for none / ReLU / Clip and optional fused residual Add.
+- 1x1 convolutions on 1x1 feature maps (fully-connected / classifier heads)
+  use a K-vectorized GEMV path with four 4-lane accumulators.
+- Group-1 convolutions with other kernel sizes, strides, dilations or padding
+  are lowered to im2col + the same 1x1 GEMM kernel; depthwise 3x3 convolutions
+  use branch-free pad-1 vector kernels for both stride 1 and stride 2.
+- The optimizer fuses Conv + Relu/Clip and Conv + Add (residual) into the
+  convolution epilogue, removing most pointwise passes from MobileNetV2-style
+  graphs.
+- Convolutions are parallelized across spatial tiles, output channels or
+  depthwise planes through a persistent worker pool whose hot dispatch and
+  join path is lock-free (packed generation/count atomic + bounded spinning
+  with condition-variable fallback when idle or on long jobs).
+- The graph executor releases intermediate tensors as soon as their last
+  consumer finishes and reuses a flat slot table; global average pooling
+  uses independent vector accumulators.
+
+On MobileNetV2 (`grace_hopper`, f32, release build, Apple M1) `tract bench`
+measures min ~11.9 ms / median ~12.0 ms single-thread and min ~3.8 ms /
+median ~4.0 ms on 4 performance-core threads (~246–251 runs/s), compared with
+~15.5 ms single-thread for ONNX Runtime on the same machine.
+
 ## Testing
 
 ```sh

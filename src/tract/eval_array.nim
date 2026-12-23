@@ -2,6 +2,8 @@
 import std/[math, algorithm]
 import errors, dtype, tensor, op, shapes, eval_math
 
+{.push boundChecks: off, overflowChecks: off, rangeChecks: off.}
+
 proc decodeCoords*(flat: int, shape: openArray[int], coords: var seq[int]) =
   var rem = flat
   for i in countdown(shape.len - 1, 0):
@@ -639,3 +641,6 @@ proc evalResize*(op: Op, inputs: openArray[Tensor]): Tensor =
   if back:
     return cur.convertTo(inputs[0].dtype)
   cur
+
+
+{.pop.}
