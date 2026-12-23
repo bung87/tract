@@ -6,6 +6,11 @@ import errors, dtype, dim
 type
   Fact* = object
     dtype*: DType
+    ## For small integer tensors (e.g. shape vectors), the symbolic values of
+    ## their elements in row-major order. `hasDimVals` distinguishes tracked
+    ## values from an untracked tensor (where `dimVals` is empty).
+    hasDimVals*: bool
+    dimVals*: seq[Dim]
     dims*: seq[Dim]
 
 proc factWithDims*(dtype: DType, dims: openArray[Dim]): Fact =

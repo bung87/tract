@@ -851,7 +851,10 @@ proc conv2dKernel[T](xp, wp, bp, outp, sp: ptr UncheckedArray[T],
     let colElems = int64(N) * kElems * int64(OH) * int64(OW)
     let macs = colElems * int64(OC)
     let is3x3Dil1 = KH == 3 and KW == 3 and dh == 1 and dw == 1
-    if colElems <= 16_000_000 and (macs >= 20_000 or (is3x3Dil1 and (sh > 1 or sw > 1))):
+    # Height-1 2D convs come from 1D audio convolutions where OW (time) is large;
+    # allow a bigger im2col budget so long sequences still use BLAS GEMM.
+    let im2colCap = if KH == 1: 64_000_000 else: 16_000_000
+    if colElems <= im2colCap and (macs >= 20_000 or (is3x3Dil1 and (sh > 1 or sw > 1))):
       runIm2colGemm[T](xp, wp, bp, outp, sp, N, IC, IH, IW, OC, OH, OW,
                        KH, KW, sh, sw, dh, dw, pbH, pbW, act, add, lo, hi)
       return
@@ -1026,7 +1029,16 @@ proc evalConv*(op: Op, inputs: openArray[Tensor]): Tensor =
     let sp = if hasSkip: cast[ptr UncheckedArray[Elem]](addr skip.data[0]) else: nil
     let lo = Elem(op.fusedActMin)
     let hi = Elem(op.fusedActMax)
-    if spatial == 2:
+    if spatial == 1:
+      # 1D convolution as a height-1 2D convolution: identical contiguous layout,
+      # reuses the fast 1x1 and im2col+GEMM kernels instead of generic N-D loops.
+      let x2 = @[x.shape[0], IC, 1, x.shape[2]]
+      let w2 = @[OC, w.shape[1], 1, kernel[0]]
+      let o2 = @[outShape[0], OC, 1, outShape[2]]
+      conv2dKernel[Elem](xp, wp, bp, op64, sp, x2, w2, o2, group,
+                         @[0, spec.padB[0]], @[1, spec.strides[0]],
+                         @[1, spec.dilations[0]], act, hasSkip, lo, hi)
+    elif spatial == 2:
       conv2dKernel[Elem](xp, wp, bp, op64, sp, x.shape, w.shape, outShape, group,
                          spec.padB, spec.strides, spec.dilations, act, hasSkip, lo, hi)
     else:
@@ -1451,6 +1463,49 @@ proc evalLayerNorm*(op: Op, inputs: openArray[Tensor]): Tensor =
           for d in 0..<idx.len: bOff += idx[d] * bStr[d]
           y += float64(bp[bOff])
         op64[base + f] = Elem(y)
+  if x0.dtype != dt:
+    return outp.convertTo(x0.dtype)
+  outp
+
+proc evalInstanceNorm*(op: Op, inputs: openArray[Tensor]): Tensor =
+  let x0 = inputs[0]
+  var dt = x0.dtype
+  var x = x0
+  if dt in {dtF16, dtBF16}:
+    x = x.convertTo(dtF32)
+    dt = dtF32
+  let shape = x.shape
+  check(shape.len >= 2, "InstanceNormalization: input rank must be >= 2")
+  let N = shape[0]
+  let C = shape[1]
+  let spNum = prodInts(shape[2 ..< shape.len])
+  let scale = if inputs[1].dtype == dt: inputs[1] else: inputs[1].convertTo(dt)
+  let bias = if inputs[2].dtype == dt: inputs[2] else: inputs[2].convertTo(dt)
+  check(scale.numel == C and bias.numel == C,
+        "InstanceNormalization: scale/bias size must match channel count " & $C)
+  let eps = float64(op.epsilon)
+  var outp = newTensorUninit(dt, shape)
+  withNumericType(dt):
+    let xp = cast[ptr UncheckedArray[Elem]](addr x.data[0])
+    let dp = cast[ptr UncheckedArray[Elem]](addr outp.data[0])
+    let sp = cast[ptr UncheckedArray[Elem]](addr scale.data[0])
+    let bp = cast[ptr UncheckedArray[Elem]](addr bias.data[0])
+    for n in 0 ..< N:
+      for c in 0 ..< C:
+        let base = (n * C + c) * spNum
+        var mean = 0.0
+        for i in 0 ..< spNum: mean += float64(xp[base + i])
+        mean /= float64(spNum)
+        var variance = 0.0
+        for i in 0 ..< spNum:
+          let d = float64(xp[base + i]) - mean
+          variance += d * d
+        variance /= float64(spNum)
+        let inv = 1.0 / sqrt(variance + eps)
+        let sc = float64(sp[c])
+        let sh = float64(bp[c])
+        for i in 0 ..< spNum:
+          dp[base + i] = Elem((float64(xp[base + i]) - mean) * inv * sc + sh)
   if x0.dtype != dt:
     return outp.convertTo(x0.dtype)
   outp

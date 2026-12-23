@@ -5,7 +5,7 @@
 ## slots (`Split`, `TopK`, `MaxPool` indices, `Dropout` mask, ...). An `Edge`
 ## addresses one output slot of one node; `node == -1` marks an absent optional
 ## input.
-import errors, dim, tensor, fact, op, infer, eval
+import errors, dtype, dim, tensor, fact, op, infer, eval
 
 type
   Edge* = object
@@ -19,6 +19,8 @@ type
     inputs*: seq[Edge]
     nOutputs*: int
     facts*: seq[Fact]
+    ## Nested subgraph models for control-flow nodes (`okIf`: then/else, `okLoop`: body).
+    subModels*: seq[Model]
 
   Model* = ref object
     nodes*: seq[Node]
@@ -73,7 +75,8 @@ proc addOutput*(m: Model, e: Edge, name = ""): void =
 proc factOfTensor*(t: Tensor): Fact =
   var ds: seq[Dim]
   for s in t.shape: ds.add dimConst(s.int64)
-  Fact(dtype: t.dtype, dims: ds)
+  let tv = trackTensorDimVals(t)
+  Fact(dtype: t.dtype, dims: ds, hasDimVals: tv.ok, dimVals: tv.vals)
 
 proc outputFact*(m: Model, k: int): Fact =
   check(k >= 0 and k < m.outputs.len, "output index " & $k & " out of range")
@@ -96,6 +99,47 @@ proc setInputFact*(m: Model, k: int, f: Fact): void =
   let e = m.inputs[k]
   check(e.node >= 0 and e.node < m.nodes.len, "invalid model input edge")
   m.nodes[e.node].facts = @[f]
+
+proc inferModelFacts*(m: Model): void
+proc runModel*(m: Model, inputs: openArray[Tensor]): seq[Tensor]
+
+proc inferIfFacts(n: Node, infos: openArray[InputInfo]): seq[Fact] =
+  let thenM = n.subModels[0]
+  let elseM = n.subModels[1]
+  check(thenM.inputs.len + 1 == n.inputs.len and elseM.inputs.len + 1 == n.inputs.len,
+        "If: subgraph outer input count mismatch")
+  for k in 0 ..< thenM.inputs.len:
+    check(infos[1 + k].present, "If: outer tensor input is absent")
+    thenM.setInputFact(k, infos[1 + k].fact)
+    elseM.setInputFact(k, infos[1 + k].fact)
+  inferModelFacts(thenM)
+  inferModelFacts(elseM)
+  check(thenM.outputs.len == n.nOutputs, "If: branch output count mismatch")
+  result = newSeq[Fact](n.nOutputs)
+  for k in 0 ..< n.nOutputs:
+    result[k] = thenM.outputFact(k)
+
+proc inferLoopFacts(n: Node, infos: openArray[InputInfo]): seq[Fact] =
+  let bodyM = n.subModels[0]
+  let nCarried = n.nOutputs
+  check(bodyM.inputs.len >= 2 + nCarried, "Loop: body input count mismatch")
+  let nOuter = bodyM.inputs.len - 2 - nCarried
+  check(n.inputs.len == 2 + nCarried + nOuter, "Loop: node input count mismatch")
+  bodyM.setInputFact(0, Fact(dtype: dtI64, dims: @[]))
+  bodyM.setInputFact(1, Fact(dtype: dtBool, dims: @[]))
+  for c in 0 ..< nCarried:
+    check(infos[2 + c].present, "Loop: carried input is absent")
+    bodyM.setInputFact(2 + c, infos[2 + c].fact)
+  for j in 0 ..< nOuter:
+    check(infos[2 + nCarried + j].present, "Loop: outer input is absent")
+    bodyM.setInputFact(2 + nCarried + j, infos[2 + nCarried + j].fact)
+  inferModelFacts(bodyM)
+  check(bodyM.outputs.len == 1 + nCarried,
+        "Loop: only carried outputs are supported, got " & $bodyM.outputs.len &
+        " body outputs for " & $nCarried & " carried inputs")
+  result = newSeq[Fact](nCarried)
+  for c in 0 ..< nCarried:
+    result[c] = bodyM.outputFact(1 + c)
 
 proc inferModelFacts*(m: Model): void =
   ## Recompute facts for every node in topological order. Source nodes keep
@@ -128,12 +172,47 @@ proc inferModelFacts*(m: Model): void =
         var inf = InputInfo(present: true, fact: p.facts[e.slot])
         if p.op.kind == okConst: inf.value = p.op.value
         infos[k] = inf
-    let outs = inferOp(n.op, infos, n.nOutputs)
+    let outs = if n.op.kind == okIf: inferIfFacts(n, infos)
+               elif n.op.kind == okLoop: inferLoopFacts(n, infos)
+               else: inferOp(n.op, infos, n.nOutputs)
     check(outs.len == n.nOutputs, "node " & $i & " inferred " & $outs.len &
           " facts for " & $n.nOutputs & " outputs")
     n.facts = outs
   for k in 0..<m.outputs.len:
     discard m.outputFact(k)
+
+proc boolValue(t: Tensor): bool =
+  check(t.numel > 0, "condition tensor must not be empty")
+  if t.dtype == dtBool: t.data[0] != 0
+  else: t.toFloats()[0] != 0.0
+
+proc intScalarValue(t: Tensor): int64 =
+  check(t.numel > 0, "integer scalar tensor must not be empty")
+  case t.dtype
+  of dtI64: cast[ptr int64](addr t.data[0])[]
+  of dtI32: cast[ptr int32](addr t.data[0])[].int64
+  of dtI16: cast[ptr int16](addr t.data[0])[].int64
+  of dtI8, dtU8, dtBool: int64(t.data[0])
+  else: int64(t.toFloats()[0])
+
+proc runLoopNode(n: Node, nodeIns: openArray[Tensor]): seq[Tensor] =
+  let bodyM = n.subModels[0]
+  let nCarried = n.nOutputs
+  let trip = int(intScalarValue(nodeIns[0]))
+  var condT = nodeIns[1]
+  var carried = nodeIns[2 ..< 2 + nCarried]
+  let outerT = nodeIns[2 + nCarried ..< nodeIns.len]
+  for it in 0 ..< trip:
+    let iterT = scalar[int64](it.int64)
+    let bodyIns = @[iterT, condT] & carried & outerT
+    for k in 0 ..< bodyM.inputs.len:
+      bodyM.setInputFact(k, factOfTensor(bodyIns[k]))
+    let bodyOuts = runModel(bodyM, bodyIns)
+    check(bodyOuts.len == 1 + nCarried, "Loop: unexpected body output count")
+    condT = bodyOuts[0]
+    carried = bodyOuts[1 ..< 1 + nCarried]
+    if not boolValue(condT): break
+  result = carried
 
 proc runModel*(m: Model, inputs: openArray[Tensor]): seq[Tensor] =
   ## Evaluate a model on concrete input tensors.
@@ -199,10 +278,24 @@ proc runModel*(m: Model, inputs: openArray[Tensor]): seq[Tensor] =
           check(e.node < m.nodes.len, "invalid edge to node " & $e.node)
           check(e.slot >= 0 and e.slot < m.nodes[e.node].nOutputs, "invalid edge slot")
           insHeap[k] = vals[slotBase[e.node] + e.slot]
-    let outs = if n.inputs.len <= insBuf.len:
-                 evalOp(n.op, insBuf[0 ..< n.inputs.len], n.nOutputs)
-               else:
-                 evalOp(n.op, insHeap, n.nOutputs)
+    var outs: seq[Tensor]
+    if n.op.kind == okIf:
+      var nodeIns = newSeq[Tensor](n.inputs.len)
+      for k in 0 ..< n.inputs.len:
+        nodeIns[k] = if n.inputs.len <= insBuf.len: insBuf[k] else: insHeap[k]
+      let subIdx = if boolValue(nodeIns[0]): 0 else: 1
+      let subM = n.subModels[subIdx]
+      outs = runModel(subM, nodeIns[1 ..< nodeIns.len])
+    elif n.op.kind == okLoop:
+      var nodeIns = newSeq[Tensor](n.inputs.len)
+      for k in 0 ..< n.inputs.len:
+        nodeIns[k] = if n.inputs.len <= insBuf.len: insBuf[k] else: insHeap[k]
+      outs = runLoopNode(n, nodeIns)
+    else:
+      outs = if n.inputs.len <= insBuf.len:
+               evalOp(n.op, insBuf[0 ..< n.inputs.len], n.nOutputs)
+             else:
+               evalOp(n.op, insHeap, n.nOutputs)
     check(outs.len == n.nOutputs, "node " & $i & " produced wrong output count")
     for s, t in outs:
       vals[slotBase[i] + s] = t

@@ -26,7 +26,7 @@ type
     # pooling
     okMaxPool, okAveragePool, okGlobalAveragePool, okGlobalMaxPool
     # normalization
-    okBatchNorm, okLayerNorm
+    okBatchNorm, okLayerNorm, okInstanceNorm
     # shape and array manipulation
     okReshape, okFlatten, okSqueeze, okUnsqueeze, okTranspose, okConcat, okSplit
     okSlice, okGather, okPad, okTile, okExpand, okShape, okConstantOfShape, okRange
@@ -35,8 +35,14 @@ type
     okReduceSum, okReduceMean, okReduceMax, okReduceMin, okReduceProd
     okReduceL1, okReduceL2, okReduceLogSum, okReduceLogSumExp, okReduceSumSquare
     okArgMax, okArgMin, okCumSum, okTopK
+    # indexing
+    okScatterND, okScatterElements
     # quantization
     okQuantizeLinear, okDequantizeLinear
+    # recurrent and random ops
+    okLSTM, okRandomNormalLike, okRandomUniformLike
+    # control flow (evaluated by Model's runner with nested subgraph models)
+    okIf, okLoop
 
   Op* = ref object
     kind*: OpKind
@@ -77,6 +83,7 @@ type
     ## When true, the Conv also adds an extra input tensor (residual skip)
     ## appended after the bias input, before applying `fusedAct`.
     fusedAdd*: bool
+    seed*: int64
 
 proc newOp*(kind: OpKind, name = ""): Op =
   Op(kind: kind, name: name, group: 1, largest: true, sorted: true)
@@ -196,10 +203,19 @@ proc opName*(op: Op): string =
   of okTopK: "TopK"
   of okQuantizeLinear: "QuantizeLinear"
   of okDequantizeLinear: "DequantizeLinear"
+  of okInstanceNorm: "InstanceNormalization"
+  of okScatterND: "ScatterND"
+  of okScatterElements: "ScatterElements"
+  of okLSTM: "LSTM"
+  of okRandomNormalLike: "RandomNormalLike"
+  of okRandomUniformLike: "RandomUniformLike"
+  of okIf: "If"
+  of okLoop: "Loop"
 
 proc isPure*(op: Op): bool =
   ## True if evaluation is deterministic and side-effect free (foldable).
-  op.kind notin {okSource, okDropout}
+  op.kind notin {okSource, okDropout, okRandomNormalLike, okRandomUniformLike,
+                 okIf, okLoop}
 
 proc isElementwiseUnary(k: OpKind): bool =
   k in {okNeg, okAbs, okReciprocal, okSqrt, okExp, okLog, okCeil, okFloor, okRound,

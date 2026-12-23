@@ -81,7 +81,7 @@ proc rebuildFold(m: Model): tuple[model: Model, changed: bool] =
       continue
 
     let nn = Node(id: nm.nodes.len, name: n.name, op: n.op, inputs: inEdges,
-                  nOutputs: n.nOutputs)
+                  nOutputs: n.nOutputs, subModels: n.subModels)
     nm.nodes.add nn
     mapped[i] = @[]
     for s in 0..<n.nOutputs:

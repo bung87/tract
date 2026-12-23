@@ -115,10 +115,13 @@ Comparisons/logic: `Equal`, `Greater`, `GreaterOrEqual`, `Less`,
 `LessOrEqual`, `And`, `Or`, `Xor`, `Not`, `Where`.
 
 Neural net: `Softmax` (legacy and opset 13+ semantics), `LogSoftmax`,
-`MatMul`, `Gemm`, `Conv` (groups, depthwise, dilation, pads, `auto_pad`),
-`ConvTranspose`, `MaxPool` (dilations, ceil mode, optional indices output),
+`MatMul`, `Gemm`, `Conv` (1D convolutions lowered to height-1 2D kernels;
+groups, depthwise, dilation, pads, `auto_pad`), `ConvTranspose`,
+`MaxPool` (dilations, ceil mode, optional indices output),
 `AveragePool` (`count_include_pad`, ceil mode), `GlobalAveragePool`,
-`GlobalMaxPool`, `BatchNormalization`, `LayerNormalization`.
+`GlobalMaxPool`, `BatchNormalization`, `LayerNormalization`,
+`InstanceNormalization`, `LSTM` (`forward`/`reverse`/`bidirectional`,
+default Sigmoid/Tanh gates).
 
 Shape/array: `Reshape` (0/-1/allowzero), `Flatten`, `Squeeze`, `Unsqueeze`,
 `Transpose`, `Concat`, `Split`, `Slice` (negative indices, steps), `Gather`,
@@ -130,7 +133,16 @@ nearest modes), `Constant`.
 Reductions/indexing: `ReduceSum`, `ReduceMean`, `ReduceMax`, `ReduceMin`,
 `ReduceProd`, `ReduceL1`, `ReduceL2`, `ReduceLogSum`, `ReduceLogSumExp`,
 `ReduceSumSquare`, `ArgMax`, `ArgMin`, `CumSum`, `TopK`,
+`ScatterND` (reduction `none`), `ScatterElements` (reduction `none`),
 `QuantizeLinear`, `DequantizeLinear`.
+
+Control flow & random: `If` (`then_branch`/`else_branch` subgraphs, outer
+tensor scope captured explicitly; output facts follow `then_branch`),
+`Loop` (loop-carried values with dynamic `cond`; scan outputs not supported).
+`SequenceEmpty`, `SplitToSequence`, `SequenceAt`, `SequenceInsert` (append,
+1D elements) and `ConcatFromSequence` (`axis=0`) are lowered to plain tensor
+ops for append-only accumulation patterns. `RandomNormalLike` and
+`RandomUniformLike` sample from a local deterministic PRNG seeded by `seed`.
 
 Both legacy attribute-based forms (for example opset 7/9/11 `Slice`, `Pad`,
 `Clip`, `Squeeze`, `Unsqueeze`, `Split`, `ReduceSum`, `TopK`) and newer
@@ -256,11 +268,21 @@ MobileNetV2 with downloaded test data, via
 
 - CPU runtime only (no GPU/Metal/CUDA backends); no NNEF/TF/other format
   loaders besides ONNX, no model serialization.
-- Operator coverage is broad but not exhaustive: control-flow
-  (`If`/`Loop`/`Scan`), recurrent ops (`LSTM`/`GRU`), `Einsum`, `GridSample`,
-  `NonMaxSuppression`, `OneHot`, `ScatterND`, `Cubic` Resize mode, sparse
-  tensors, external functions and the `ai.onnx.ml` domain are not supported and
-  fail with an explicit error.
+- Operator coverage is broad but not exhaustive: `Scan`, recurrent ops other
+  than `LSTM` (`GRU`/`RNN`), `Einsum`, `GridSample`, `NonMaxSuppression`,
+  `OneHot`, `Cubic` Resize mode, sparse tensors, external functions and the
+  `ai.onnx.ml` domain are not supported and fail with an explicit error.
+  Remaining limits on supported new ops: `LSTM` rejects `input_forget=1` and
+  `clip` and uses default Sigmoid/Tanh activations; `Loop` does not support
+  scan outputs; sequence lowering only covers `SequenceAt` on 1-element
+  `SplitToSequence` chunks and append-only `SequenceInsert` into an
+  accumulated `ConcatFromSequence(axis=0)`; `ScatterND`/`ScatterElements` only
+  support reduction `none`.
+- For dynamic-shape graphs where symbolic shape approximations make static
+  output ranks differ from the declared ranks (e.g. rank-changing `Squeeze`
+  guarded by an `If` on tensor shape), `analyse(checkRanks = false)` runs full
+  shape/dtype inference and dtype checks while skipping the static output
+  rank assertion; runtime evaluation still computes concrete shapes dynamically.
 - No fused int8/quantized convolution kernels; `QuantizeLinear` /
   `DequantizeLinear` are implemented as element-wise ops.
 - `f16`/`bf16` tensors are converted to `f32` for computation in most kernels.

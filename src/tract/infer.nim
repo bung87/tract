@@ -12,12 +12,22 @@ type
 proc info*(f: Fact, v: Tensor = nil): InputInfo =
   InputInfo(present: true, fact: f, value: v)
 
+proc trackTensorDimVals*(t: Tensor): tuple[ok: bool, vals: seq[Dim]] =
+  if t.isNil or t.numel > 4096 or
+     t.dtype notin {dtI64, dtI32, dtI16, dtI8, dtU8, dtU16, dtU32, dtU64}:
+    return (false, @[])
+  let f = t.toFloats()
+  result.ok = true
+  result.vals = newSeq[Dim](f.len)
+  for i, v in f: result.vals[i] = dimConst(int64(v))
+
 proc infoOf(v: Tensor): InputInfo =
   ## Input info for a known constant tensor.
-  InputInfo(present: true, fact: Fact(dtype: v.dtype, dims: block:
-    var ds: seq[Dim]
-    for s in v.shape: ds.add dimConst(s.int64)
-    ds), value: v)
+  var ds: seq[Dim]
+  for s in v.shape: ds.add dimConst(s.int64)
+  let tv = trackTensorDimVals(v)
+  let f = Fact(dtype: v.dtype, dims: ds, hasDimVals: tv.ok, dimVals: tv.vals)
+  InputInfo(present: true, fact: f, value: v)
 
 proc missingInfo(): InputInfo = InputInfo(present: false)
 
@@ -268,12 +278,44 @@ proc inferLayerNorm(op: Op, inputs: openArray[InputInfo]): seq[Fact] =
     discard normalizeAxis(op.axis, x.dims.len)
   @[x]
 
+proc inferLSTM(op: Op, inputs: openArray[InputInfo], nOutputs: int): seq[Fact] =
+  let x = reqFact(op, inputs, 0)
+  let w = reqFact(op, inputs, 1)
+  check(x.dims.len == 3, "LSTM: X must be rank 3")
+  check(w.dims.len == 3, "LSTM: W must be rank 3")
+  let hDim = dimConst(requireConst(w.dims[1], "LSTM 4*H") div 4)
+  let yDims = @[x.dims[0], w.dims[0], x.dims[1], hDim]
+  var res: seq[Fact] = @[]
+  if nOutputs >= 1: res.add Fact(dtype: x.dtype, dims: yDims)
+  let stateDims = @[w.dims[0], x.dims[1], hDim]
+  if nOutputs >= 2: res.add Fact(dtype: x.dtype, dims: stateDims)
+  if nOutputs >= 3: res.add Fact(dtype: x.dtype, dims: stateDims)
+  result = res
+
 # ---------------------------------------------------------------------------
 # Array / shape manipulation
 # ---------------------------------------------------------------------------
 
 proc inferReshape(op: Op, inputs: openArray[InputInfo]): seq[Fact] =
   let x = reqFact(op, inputs, 0)
+  if inputs[1].value.isNil:
+    var outDims: seq[Dim] = @[]
+    if inputs[1].fact.hasDimVals:
+      for i, orig in inputs[1].fact.dimVals:
+        if orig.isConst and orig.value == 0 and not op.allowzero:
+          check(i < x.dims.len, "Reshape: 0 axis out of range")
+          outDims.add x.dims[i]
+        elif orig.isConst and orig.value == -1:
+          outDims.add dimSym("rs_infer_" & op.name)
+        else:
+          outDims.add orig
+    else:
+      let sf = inputs[1].fact
+      check(sf.dims.len == 1 and sf.dims[0].isConst,
+            "Reshape: cannot infer output rank from shape fact " & $sf.dims)
+      for i in 0 ..< int(sf.dims[0].value):
+        outDims.add dimSym("rs_dim_" & $i & "_" & op.name)
+    return @[Fact(dtype: x.dtype, dims: outDims)]
   let shapeVals = constInts(op, inputs, 1, "shape")
   var outDims = newSeq[Dim](shapeVals.len)
   var inferIdx = -1
@@ -380,7 +422,8 @@ proc inferConcat(op: Op, inputs: openArray[InputInfo]): seq[Fact] =
   var outDims = presentInputs[0].fact.dims
   for k, inp in presentInputs:
     let f = inp.fact
-    check(f.dims.len == rank, "Concat: input rank mismatch")
+    check(f.dims.len == rank, "Concat '" & op.name & "': input rank mismatch: expected " &
+          $rank & " got " & $f.dims & " at input " & $k)
     dt = promoteDTypes(dt, f.dtype)
     for i in 0..<rank:
       if i == axis:
@@ -423,6 +466,23 @@ proc inferSplit(op: Op, inputs: openArray[InputInfo], nOutputs: int): seq[Fact] 
 proc inferSlice(op: Op, inputs: openArray[InputInfo]): seq[Fact] =
   let x = reqFact(op, inputs, 0)
   let rank = x.dims.len
+  if inputs[1].value.isNil or inputs[2].value.isNil:
+    let rawAxes = if has(inputs, 3) and inputs[3].present and
+                     not inputs[3].value.isNil: constInts(op, inputs, 3, "axes")
+                  else: @[]
+    var axes: seq[int]
+    if rawAxes.len > 0:
+      var ax: seq[int]
+      for v in rawAxes: ax.add int(v)
+      axes = normalizeAxes(ax, rank)
+    else:
+      check(inputs[1].fact.dims.len == 1 and inputs[1].fact.dims[0].isConst,
+            "Slice: cannot infer sliced axis count from non-constant starts")
+      for i in 0 ..< int(inputs[1].fact.dims[0].value): axes.add i
+    var outDims = x.dims
+    for ax in axes:
+      outDims[ax] = dimSym("slice_dim_" & $ax & "_" & op.name)
+    return @[Fact(dtype: x.dtype, dims: outDims)]
   let starts = constInts(op, inputs, 1, "starts")
   let ends = constInts(op, inputs, 2, "ends")
   check(starts.len == ends.len, "Slice: starts and ends length mismatch")
@@ -465,8 +525,7 @@ proc inferSlice(op: Op, inputs: openArray[InputInfo]): seq[Fact] =
         else:
           outDims[ax] = (d.min(dimConst(ends[i])) - starts[i] + (step - 1)) div step
       else:
-        tractError("Slice: cannot infer output dim for symbolic axis " & $d &
-                   " with start=" & $starts[i] & " end=" & $ends[i] & " step=" & $step)
+        outDims[ax] = dimSym("slice_sym_" & $ax & "_" & op.name)
   @[Fact(dtype: x.dtype, dims: outDims)]
 
 proc inferGather(op: Op, inputs: openArray[InputInfo]): seq[Fact] =
@@ -483,7 +542,6 @@ proc inferGather(op: Op, inputs: openArray[InputInfo]): seq[Fact] =
 proc inferPad(op: Op, inputs: openArray[InputInfo]): seq[Fact] =
   let x = reqFact(op, inputs, 0)
   let rank = x.dims.len
-  let rawPads = constInts(op, inputs, 1, "pads")
   var axes: seq[int]
   if has(inputs, 3) and inputs[3].present:
     let rawAxes = constIntsIfPresent(op, inputs, 3, "axes")
@@ -495,13 +553,18 @@ proc inferPad(op: Op, inputs: openArray[InputInfo]): seq[Fact] =
       for i in 0..<rank: axes.add i
   else:
     for i in 0..<rank: axes.add i
-  check(rawPads.len == 2 * axes.len, "Pad: pads length " & $rawPads.len &
+  var padVals: seq[Dim] = @[]
+  if has(inputs, 1) and inputs[1].present and not inputs[1].value.isNil:
+    for v in constInts(op, inputs, 1, "pads"): padVals.add dimConst(v)
+  elif has(inputs, 1) and inputs[1].fact.hasDimVals:
+    padVals = inputs[1].fact.dimVals
+  else:
+    for i in 0 ..< 2 * axes.len: padVals.add dimSym("pad_v_" & $i & "_" & op.name)
+  check(padVals.len == 2 * axes.len, "Pad: pads length " & $padVals.len &
         " != 2 * axes (" & $(2 * axes.len) & ")")
   var outDims = x.dims
   for i, ax in axes:
-    let pb = rawPads[i]
-    let pe = rawPads[axes.len + i]
-    let nd = x.dims[ax] + pb.int + pe.int
+    let nd = x.dims[ax] + padVals[i] + padVals[axes.len + i]
     if nd.isConst: check(nd.value >= 0, "Pad: negative output dimension on axis " & $ax)
     outDims[ax] = nd
   @[Fact(dtype: x.dtype, dims: outDims)]
@@ -517,9 +580,18 @@ proc inferTile(op: Op, inputs: openArray[InputInfo]): seq[Fact] =
 
 proc inferExpand(op: Op, inputs: openArray[InputInfo]): seq[Fact] =
   let x = reqFact(op, inputs, 0)
-  let shapeVals = constInts(op, inputs, 1, "shape")
   var targetDims: seq[Dim]
-  for v in shapeVals: targetDims.add dimConst(v)
+  if has(inputs, 1) and not inputs[1].value.isNil:
+    for v in constInts(op, inputs, 1, "shape"): targetDims.add dimConst(v)
+  elif has(inputs, 1) and inputs[1].fact.hasDimVals:
+    targetDims = inputs[1].fact.dimVals
+  else:
+    let sf = reqFact(op, inputs, 1)
+    check(sf.dims.len == 1 and sf.dims[0].isConst,
+          "Expand '" & op.name & "': cannot infer target rank from shape fact " &
+          $sf.dims & " for x dims " & $x.dims)
+    for i in 0 ..< int(sf.dims[0].value):
+      targetDims.add dimSym("exp_dim_" & $i & "_" & op.name)
   @[Fact(dtype: x.dtype, dims: broadcastDims(x.dims, targetDims))]
 
 proc inferShape(op: Op, inputs: openArray[InputInfo]): seq[Fact] =
@@ -535,26 +607,53 @@ proc inferShape(op: Op, inputs: openArray[InputInfo]): seq[Fact] =
   @[Fact(dtype: dtI64, dims: @[dimConst(length.int64)])]
 
 proc inferConstantOfShape(op: Op, inputs: openArray[InputInfo]): seq[Fact] =
-  let shapeVals = constInts(op, inputs, 0, "shape")
   var dt = dtF32
   if not op.value.isNil: dt = op.value.dtype
   var dims: seq[Dim]
-  for v in shapeVals: dims.add dimConst(v)
-  @[Fact(dtype: dt, dims: dims)]
+  if has(inputs, 0) and not inputs[0].value.isNil:
+    for v in constInts(op, inputs, 0, "shape"): dims.add dimConst(v)
+  elif has(inputs, 0) and inputs[0].fact.hasDimVals:
+    dims = inputs[0].fact.dimVals
+  else:
+    let sf = reqFact(op, inputs, 0)
+    check(sf.dims.len == 1 and sf.dims[0].isConst,
+          "ConstantOfShape: cannot infer output rank from shape fact " & $sf.dims)
+    let nDims = int(sf.dims[0].value)
+    for i in 0 ..< nDims: dims.add dimSym("cs_dim_" & $i & "_" & op.name)
+  var totalDim = dimConst(1)
+  for d in dims: totalDim = totalDim * d
+  var hasVals = false
+  var vals: seq[Dim] = @[]
+  if totalDim.isConst and totalDim.value <= 4096 and not op.value.isNil:
+    let fillVal = int64(op.value.toFloats()[0])
+    hasVals = true
+    vals = newSeq[Dim](int(totalDim.value))
+    for i in 0 ..< vals.len: vals[i] = dimConst(fillVal)
+  @[Fact(dtype: dt, dims: dims, hasDimVals: hasVals, dimVals: vals)]
+
+proc scalarDimInput(op: Op, inputs: openArray[InputInfo], i: int,
+                    what: string): tuple[ok: bool, d: Dim] =
+  if has(inputs, i):
+    if not inputs[i].value.isNil:
+      return (true, dimConst(scalarInt(op, inputs, i, what)))
+    if inputs[i].fact.hasDimVals and inputs[i].fact.dimVals.len == 1:
+      return (true, inputs[i].fact.dimVals[0])
+  result = (false, nil)
 
 proc inferRange(op: Op, inputs: openArray[InputInfo]): seq[Fact] =
-  let start = inputs[0].value
-  let limit = inputs[1].value
-  let delta = inputs[2].value
-  check(not start.isNil and not limit.isNil and not delta.isNil,
-        "Range: start, limit and delta must be constant")
-  let s = start.toFloats()[0]
-  let l = limit.toFloats()[0]
-  let d = delta.toFloats()[0]
-  check(d != 0.0, "Range: delta cannot be zero")
-  let n = max(0.0, ceil((l - s) / d))
-  @[Fact(dtype: promoteDTypes(start.dtype, promoteDTypes(limit.dtype, delta.dtype)),
-         dims: @[dimConst(n.int64)])]
+  let sf = reqFact(op, inputs, 0)
+  let lf = reqFact(op, inputs, 1)
+  let df = reqFact(op, inputs, 2)
+  let dt = promoteDTypes(sf.dtype, promoteDTypes(lf.dtype, df.dtype))
+  let sD = scalarDimInput(op, inputs, 0, "start")
+  let lD = scalarDimInput(op, inputs, 1, "limit")
+  let dD = scalarDimInput(op, inputs, 2, "delta")
+  var nDim = dimSym("range_len_" & op.name)
+  if sD.ok and lD.ok and dD.ok:
+    check(not dD.d.isConst or dD.d.value != 0, "Range: delta cannot be zero")
+    if dD.d.isConst and dD.d.value > 0:
+      nDim = (lD.d - sD.d + dimConst(dD.d.value - 1)) div dD.d
+  @[Fact(dtype: dt, dims: @[nDim])]
 
 proc inferCast(op: Op, inputs: openArray[InputInfo]): seq[Fact] =
   let x = reqFact(op, inputs, 0)
@@ -608,7 +707,7 @@ proc inferResize(op: Op, inputs: openArray[InputInfo]): seq[Fact] =
       if abs(scale - rounded) < 1e-12 and rounded >= 1.0:
         outDims[ax] = d * int(rounded)
       else:
-        tractError("Resize: cannot infer symbolic dimension " & $d & " with scale " & $scale)
+        outDims[ax] = dimSym("resize_dim_" & $ax & "_" & op.name)
   @[Fact(dtype: x.dtype, dims: outDims)]
 
 # ---------------------------------------------------------------------------
@@ -655,9 +754,12 @@ proc inferTopK(op: Op, inputs: openArray[InputInfo], nOutputs: int): seq[Fact] =
   let x = reqFact(op, inputs, 0)
   let rank = x.dims.len
   let axis = normalizeAxis(if op.hasAxis: op.axis else: -1, rank)
-  let k = scalarInt(op, inputs, 1, "K")
   var outDims = x.dims
-  outDims[axis] = dimConst(k)
+  let kd = scalarDimInput(op, inputs, 1, "K")
+  if kd.ok:
+    outDims[axis] = kd.d
+  else:
+    outDims[axis] = dimSym("topk_k_" & op.name)
   let valsFact = Fact(dtype: x.dtype, dims: outDims)
   let idxFact = Fact(dtype: dtI64, dims: outDims)
   if nOutputs <= 1: return @[valsFact]
@@ -680,6 +782,168 @@ proc inferDequantizeLinear(op: Op, inputs: openArray[InputInfo]): seq[Fact] =
 # Dispatch
 # ---------------------------------------------------------------------------
 
+proc applyDimVals(op: Op, inputs: openArray[InputInfo], res: var seq[Fact]) =
+  ## Track element values of small integer vectors so shape arithmetic stays
+  ## symbolic and vector lengths stay concrete across inference passes.
+  if res.len != 1 or inputs.len == 0: return
+  case op.kind
+  of okCast, okIdentity, okReshape, okSqueeze, okUnsqueeze, okRound, okFloor, okCeil:
+    if inputs[0].present and inputs[0].fact.hasDimVals:
+      res[0].dimVals = inputs[0].fact.dimVals
+      res[0].hasDimVals = true
+  of okSlice:
+    if inputs[0].present and inputs[0].fact.hasDimVals and
+       inputs[0].fact.dims.len == 1 and not inputs[1].value.isNil and
+       not inputs[2].value.isNil:
+      let src = inputs[0].fact.dimVals
+      let starts = constInts(op, inputs, 1, "starts")
+      let ends = constInts(op, inputs, 2, "ends")
+      let ax = if has(inputs, 3) and not inputs[3].value.isNil:
+                 int(constInts(op, inputs, 3, "axes")[0]) else: 0
+      let stepVal = if has(inputs, 4) and not inputs[4].value.isNil:
+                      constInts(op, inputs, 4, "steps")[0] else: 1
+      if normalizeAxis(ax, 1) == 0 and starts.len == 1:
+        let r = computeSliceAxis(src.len, starts[0], ends[0], stepVal)
+        if r.count >= 0 and r.count <= 4096:
+          var vals: seq[Dim] = @[]
+          for k in 0 ..< r.count:
+            vals.add src[r.first + k * int(stepVal)]
+          res[0].dimVals = vals
+          res[0].hasDimVals = true
+  of okTranspose:
+    if inputs[0].present and inputs[0].fact.hasDimVals and op.hasAxes:
+      var dimsOk = true
+      var inDims: seq[int] = @[]
+      for d in inputs[0].fact.dims:
+        if d.isConst: inDims.add int(d.value) else: dimsOk = false
+      if dimsOk and inDims.len == op.axes.len and inDims.len >= 1:
+        let src = inputs[0].fact.dimVals
+        let n = src.len
+        if n <= 4096:
+          var outDims = newSeq[int](inDims.len)
+          var inStrides = newSeq[int](inDims.len)
+          var st = 1
+          for k in countdown(inDims.len - 1, 0):
+            inStrides[k] = st
+            st *= inDims[k]
+          for i, p in op.axes: outDims[i] = inDims[p]
+          var vals = newSeq[Dim](n)
+          var oc = newSeq[int](inDims.len)
+          for j in 0 ..< n:
+            var rem = j
+            for k in countdown(inDims.len - 1, 0):
+              oc[k] = rem mod outDims[k]
+              rem = rem div outDims[k]
+            var inFlat = 0
+            for i in 0 ..< inDims.len:
+              inFlat += oc[i] * inStrides[op.axes[i]]
+            vals[j] = src[inFlat]
+          res[0].dimVals = vals
+          res[0].hasDimVals = true
+  of okAdd, okSub, okMul:
+    if inputs[0].present and inputs[1].present and
+       inputs[0].fact.hasDimVals and inputs[1].fact.hasDimVals:
+      let a = inputs[0].fact.dimVals
+      let b = inputs[1].fact.dimVals
+      let vals = block:
+        let kind = op.kind
+        var outV: seq[Dim] = @[]
+        if (a.len == b.len or a.len == 1 or b.len == 1) and max(a.len, b.len) <= 4096:
+          outV = newSeq[Dim](max(a.len, b.len))
+          for i in 0 ..< outV.len:
+            let va = if a.len == 1: a[0] else: a[i]
+            let vb = if b.len == 1: b[0] else: b[i]
+            outV[i] = case kind
+              of okAdd: va + vb
+              of okSub: va - vb
+              else: va * vb
+        outV
+      if vals.len > 0 or (a.len == 1 and b.len == 1):
+        res[0].dimVals = vals
+        res[0].hasDimVals = true
+  of okClip:
+    if inputs[0].present and inputs[0].fact.hasDimVals:
+      var vals = inputs[0].fact.dimVals
+      let minD = scalarDimInput(op, inputs, 1, "min")
+      let maxD = scalarDimInput(op, inputs, 2, "max")
+      if (not minD.ok or minD.d.isConst) and (not maxD.ok or maxD.d.isConst):
+        for i in 0 ..< vals.len:
+          if minD.ok: vals[i] = vals[i].max(minD.d)
+          if maxD.ok: vals[i] = vals[i].min(maxD.d)
+        res[0].dimVals = vals
+        res[0].hasDimVals = true
+  of okReduceMax:
+    if inputs[0].present and inputs[0].fact.hasDimVals and
+       inputs[0].fact.dims.len == 1 and inputs[0].fact.dimVals.len in 1 .. 256:
+      var m = inputs[0].fact.dimVals[0]
+      for i in 1 ..< inputs[0].fact.dimVals.len:
+        m = m.max(inputs[0].fact.dimVals[i])
+      res[0].dimVals = @[m]
+      res[0].hasDimVals = true
+  of okShape:
+    if inputs[0].present:
+      let dims = inputs[0].fact.dims
+      let rank = dims.len
+      var start = if op.hasShapeStart: op.shapeStart else: 0
+      var stop = if op.hasShapeEnd: op.shapeEnd else: rank
+      if start < 0: start += rank
+      if stop < 0: stop += rank
+      start = clamp(start, 0, rank)
+      stop = clamp(stop, 0, rank)
+      res[0].dimVals = dims[start ..< stop]
+      res[0].hasDimVals = true
+  of okGather:
+    if inputs[0].present and inputs[0].fact.hasDimVals and
+       inputs[0].fact.dims.len == 1 and has(inputs, 1) and
+       not inputs[1].value.isNil:
+      let axis = normalizeAxis(if op.hasAxis: op.axis else: op.gatherAxis, 1)
+      if axis == 0:
+        let src = inputs[0].fact.dimVals
+        var vals: seq[Dim] = @[]
+        for iv in constInts(op, inputs, 1, "indices"):
+          var idx = int(iv)
+          if idx < 0: idx += src.len
+          check(idx >= 0 and idx < src.len, "Gather: index out of bounds for dimVals")
+          vals.add src[idx]
+        res[0].dimVals = vals
+        res[0].hasDimVals = true
+  of okConcat:
+    let rank = inputs[0].fact.dims.len
+    let axis = normalizeAxis(if op.hasAxis: op.axis else: 0, max(1, rank))
+    if axis == 0 and rank == 1:
+      var vals: seq[Dim] = @[]
+      var ok = true
+      for inp in inputs:
+        if not inp.present or not inp.fact.hasDimVals or inp.fact.dims.len != 1:
+          ok = false
+          break
+        vals.add inp.fact.dimVals
+      if ok:
+        res[0].dimVals = vals
+        res[0].hasDimVals = true
+  of okWhere:
+    if inputs[0].present and inputs[1].present and inputs[2].present:
+      var totalDim = dimConst(1)
+      for d in res[0].dims: totalDim = totalDim * d
+      if totalDim.isConst and totalDim.value >= 1 and totalDim.value <= 4096:
+        let n = int(totalDim.value)
+        let d1 = inputs[1].fact.hasDimVals
+        let d2 = inputs[2].fact.hasDimVals
+        let n1 = if d1: inputs[1].fact.dimVals.len else: 0
+        let n2 = if d2: inputs[2].fact.dimVals.len else: 0
+        if (not d1 or n1 == n or n1 == 1) and (not d2 or n2 == n or n2 == 1):
+          var vals = newSeq[Dim](n)
+          for i in 0 ..< n:
+            let a = if d1: (if n1 == 1: inputs[1].fact.dimVals[0] else: inputs[1].fact.dimVals[i])
+                    else: dimSym("where_a_" & $i & "_" & op.name)
+            let b = if d2: (if n2 == 1: inputs[2].fact.dimVals[0] else: inputs[2].fact.dimVals[i])
+                    else: dimSym("where_b_" & $i & "_" & op.name)
+            vals[i] = if a == b: a else: dimSym("where_v_" & $i & "_" & op.name)
+          res[0].dimVals = vals
+          res[0].hasDimVals = true
+  else:
+    discard
+
 proc inferOp*(op: Op, inputs: openArray[InputInfo], nOutputs: int): seq[Fact] =
   ## Compute output facts for `op` given input facts/values.
   case op.kind
@@ -687,7 +951,8 @@ proc inferOp*(op: Op, inputs: openArray[InputInfo], nOutputs: int): seq[Fact] =
     let v = op.value
     var ds: seq[Dim]
     for s in v.shape: ds.add dimConst(s.int64)
-    return @[Fact(dtype: v.dtype, dims: ds)]
+    let tv = trackTensorDimVals(v)
+    return @[Fact(dtype: v.dtype, dims: ds, hasDimVals: tv.ok, dimVals: tv.vals)]
   of okSource:
     tractError("Source op has no inferred fact; its fact must be supplied")
   of okAdd, okSub, okMul, okDiv, okPow, okMax, okMin, okMod, okPRelu,
@@ -774,5 +1039,16 @@ proc inferOp*(op: Op, inputs: openArray[InputInfo], nOutputs: int): seq[Fact] =
     result = inferQuantizeLinear(op, inputs)
   of okDequantizeLinear:
     result = inferDequantizeLinear(op, inputs)
+  of okInstanceNorm, okScatterND, okScatterElements:
+    result = @[reqFact(op, inputs, 0)]
+  of okLSTM:
+    result = inferLSTM(op, inputs, nOutputs)
+  of okRandomNormalLike, okRandomUniformLike:
+    let x = reqFact(op, inputs, 0)
+    let dt = if op.toDType == dtBool: dtF32 else: op.toDType
+    result = @[Fact(dtype: dt, dims: x.dims)]
+  of okIf, okLoop:
+    tractError("control-flow facts are computed by inferModelFacts")
+  applyDimVals(op, inputs, result)
   if result.len != nOutputs:
     tractError(opName(op) & ": expected " & $nOutputs & " outputs, inferred " & $result.len)

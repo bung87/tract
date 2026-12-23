@@ -4,12 +4,13 @@ import errors, dtype, dim, tensor
 
 type
   PReader = object
-    data: string
+    data: ref string
     pos: int
     limit: int
 
   OnnxAttributeKind* = enum
-    oaUndefined, oaFloat, oaInt, oaString, oaTensor, oaFloats, oaInts, oaStrings
+    oaUndefined, oaFloat, oaInt, oaString, oaTensor, oaFloats, oaInts, oaStrings,
+    oaGraph
 
   OnnxAttribute* = object
     name*: string
@@ -21,6 +22,7 @@ type
     floats*: seq[float32]
     ints*: seq[int64]
     strings*: seq[string]
+    g*: ref OnnxGraph
 
   OnnxNode* = object
     inputs*: seq[string]
@@ -97,7 +99,9 @@ proc skipField(r: var PReader, wire: int) =
   case wire
   of 0: discard readVarint(r)
   of 1: discard readFixed64(r)
-  of 2: discard readString(r)
+  of 2:
+    let l = readLen(r)
+    inc r.pos, l
   of 5: discard readFixed32(r)
   else: tractError("onnx: unsupported protobuf wire type " & $wire)
 
@@ -326,6 +330,8 @@ proc rawTensorToTensor(raw: RawTensor, baseDir: string): Tensor =
 # AttributeProto
 # ---------------------------------------------------------------------------
 
+proc parseGraph(r: var PReader, baseDir: string): OnnxGraph
+
 proc parseAttribute(r: var PReader, baseDir: string): OnnxAttribute =
   var tensorPresent = false
   var rawT: RawTensor
@@ -351,10 +357,12 @@ proc parseAttribute(r: var PReader, baseDir: string): OnnxAttribute =
       tensorPresent = true
       result.kind = oaTensor
     of 6:
-      # embedded graph attribute (unsupported, skip submessage)
+      check(wire == 2, "onnx: malformed graph attribute")
       var sr = subReader(r)
-      discard sr
-      tractError("onnx: graph attributes are not supported")
+      let sub = parseGraph(sr, baseDir)
+      result.g = new(OnnxGraph)
+      result.g[] = sub
+      result.kind = oaGraph
     of 7: readPackedFloat(r, wire, result.floats)
     of 8: readPackedInt64(r, wire, result.ints)
     of 9:
@@ -461,7 +469,8 @@ proc parseTypeProto(r: var PReader, vi: var OnnxValueInfo) =
           else: skipField(sr, tw)
         else: skipField(sr, tw)
     of 4, 5, 7, 8, 9:
-      tractError("onnx: only tensor value types are supported")
+      # Non-tensor ValueInfo (e.g. sequence formal inputs in Loop subgraphs).
+      skipField(r, wire)
     else:
       skipField(r, wire)
 
@@ -530,7 +539,9 @@ proc parseOnnxModel*(data: string, baseDir = ""): OnnxModel =
   result.opsetVersion = 1
   result.opsetDomain = ""
   var graphPresent = false
-  var r = PReader(data: data, pos: 0, limit: data.len)
+  let sharedData = new(string)
+  sharedData[] = data
+  var r = PReader(data: sharedData, pos: 0, limit: data.len)
   while r.pos < r.limit:
     let (field, wire) = readTag(r)
     case field

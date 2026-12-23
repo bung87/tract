@@ -1,6 +1,6 @@
 ## Runtime operator dispatch: evaluates one `Op` on concrete input tensors.
 import errors, dtype, tensor, op
-import eval_math, eval_conv, eval_array, eval_reduce
+import eval_math, eval_conv, eval_array, eval_reduce, eval_rnn
 
 proc evalOp*(op: Op, inputs: openArray[Tensor], nOutputs: int): seq[Tensor] =
   ## Evaluate `op` given its already evaluated inputs. Missing optional inputs
@@ -45,6 +45,20 @@ proc evalOp*(op: Op, inputs: openArray[Tensor], nOutputs: int): seq[Tensor] =
     result = @[evalBatchNorm(op, inputs)]
   of okLayerNorm:
     result = @[evalLayerNorm(op, inputs)]
+  of okInstanceNorm:
+    result = @[evalInstanceNorm(op, inputs)]
+  of okScatterND:
+    result = @[evalScatterND(op, inputs)]
+  of okScatterElements:
+    result = @[evalScatterElements(op, inputs)]
+  of okLSTM:
+    result = evalLSTM(op, inputs, nOutputs)
+  of okRandomNormalLike:
+    result = @[evalRandomNormalLike(op, inputs)]
+  of okRandomUniformLike:
+    result = @[evalRandomUniformLike(op, inputs)]
+  of okIf, okLoop:
+    tractError(opName(op) & ": control flow nodes are evaluated by runModel")
   of okReshape:
     result = @[evalReshape(op, inputs)]
   of okFlatten:

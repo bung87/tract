@@ -5,7 +5,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 mkdir -p .nimcache/test-bin
 NIM="${NIM:-nim}"
-for t in tests/tcore.nim tests/tfixtures.nim tests/tmobilenet.nim; do
+for t in tests/tcore.nim tests/tfixtures.nim tests/tmobilenet.nim tests/tkokoro_ops.nim; do
   name="$(basename "$t" .nim)"
   echo "=== $t ==="
   "$NIM" c -r --hints:off --warnings:off --path:src \

@@ -748,4 +748,46 @@ proc evalGemm*(op: Op, inputs: openArray[Tensor]): Tensor =
   outp
 
 
+proc nextPrngU64(s: var uint64): uint64 =
+  var x = s
+  x = x xor (x shr 12)
+  x = x xor (x shl 25)
+  x = x xor (x shr 27)
+  s = x
+  result = x * 2685821657736338717'u64
+
+proc nextUnitFloat(s: var uint64): float64 =
+  result = float64(nextPrngU64(s) shr 11) * (1.0 / 9007199254740992.0)
+
+proc evalRandomNormalLike*(op: Op, inputs: openArray[Tensor]): Tensor =
+  ## RandomNormalLike with Box-Muller sampling from a local deterministic PRNG
+  ## so evaluation needs no shared global RNG state.
+  let shape = inputs[0].shape
+  let dt = if op.toDType != dtF32: op.toDType else: dtF32
+  var tmp = newTensorUninit(dtF32, shape)
+  var state = uint64(op.seed)
+  if state == 0: state = 0x9E3779B97F4A7C15'u64
+  let mean = float64(op.alpha)
+  let scale = float64(op.beta)
+  let p = cast[ptr UncheckedArray[float32]](addr tmp.data[0])
+  for i in 0 ..< tmp.numel:
+    let u1 = max(nextUnitFloat(state), 1e-12)
+    let u2 = nextUnitFloat(state)
+    let z = sqrt(-2.0 * ln(u1)) * cos(2.0 * PI * u2)
+    p[i] = float32(mean + scale * z)
+  result = if dt != dtF32: tmp.convertTo(dt) else: tmp
+
+proc evalRandomUniformLike*(op: Op, inputs: openArray[Tensor]): Tensor =
+  let shape = inputs[0].shape
+  let dt = if op.toDType != dtF32: op.toDType else: dtF32
+  var tmp = newTensorUninit(dtF32, shape)
+  var state = uint64(op.seed)
+  if state == 0: state = 0x517CC1B727220A95'u64
+  let low = float64(op.alpha)
+  let high = float64(op.beta)
+  let p = cast[ptr UncheckedArray[float32]](addr tmp.data[0])
+  for i in 0 ..< tmp.numel:
+    p[i] = float32(low + (high - low) * nextUnitFloat(state))
+  result = if dt != dtF32: tmp.convertTo(dt) else: tmp
+
 {.pop.}

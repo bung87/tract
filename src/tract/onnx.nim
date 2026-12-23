@@ -1,14 +1,16 @@
 ## ONNX importer: turns a parsed `OnnxModel` into the typed `Model` graph and
 ## exposes an `InferenceModel` with a tract-like API (`set_input_fact`,
 ## `analyse`, `into_model`).
-import std/[tables, strutils]
-import errors, tensor, fact, op, model, onnx_proto, runtime
+import std/[tables, strutils, sets]
+import errors, dtype, tensor, fact, op, model, onnx_proto, runtime
 
 type
-  Importer = object
+  Importer = ref object
     m: Model
     names: Table[string, Edge]
     opset: int64
+    parent: Importer
+    seqSplits: Table[string, tuple[src: string, axis: int]]
 
   InferenceModel* = ref object
     model*: Model
@@ -138,6 +140,56 @@ proc constantTensor(node: OnnxNode): Tensor =
     result = i64Vec(intsAttr(node, "value_ints"))
   else:
     tractError("onnx: Constant node '" & node.name & "' has no supported value attribute")
+
+proc findSplitSource(imp: Importer, seqName: string,
+                     srcName: var string, axis: var int): bool =
+  var cur = imp
+  while cur != nil:
+    if cur.seqSplits.hasKey(seqName):
+      let entry = cur.seqSplits[seqName]
+      srcName = entry.src
+      axis = entry.axis
+      return true
+    cur = cur.parent
+  result = false
+
+proc outerRefsOf(g: OnnxGraph, parent: Importer): seq[string] =
+  ## Ordered unique outer-scope tensor names referenced by nodes of `g`.
+  ## `SequenceAt` on a parent SplitToSequence contributes the split's source
+  ## tensor instead of the sequence value itself.
+  var localDefs = initHashSet[string]()
+  for vi in g.inputs: localDefs.incl(vi.name)
+  for init in g.initializers: localDefs.incl(init.name)
+  for n in g.nodes:
+    for o in n.outputs:
+      if o.len > 0: localDefs.incl(o)
+
+  var seen = initHashSet[string]()
+  template addOuter(name: string) =
+    if name.len > 0 and name notin localDefs and name notin seen:
+      seen.incl(name)
+      result.add name
+
+  for n in g.nodes:
+    for k, inName in n.inputs:
+      if n.opType == "SequenceAt" and k == 0:
+        var srcName = ""
+        var axis = 0
+        if not findSplitSource(parent, inName, srcName, axis):
+          tractError("onnx: SequenceAt on unknown sequence '" & inName & "'")
+        addOuter(srcName)
+      else:
+        addOuter(inName)
+
+proc importSubModel(g: OnnxGraph, parent: Importer,
+                    outerNames: seq[string]): Model
+proc importNodes(imp: var Importer, nodes: seq[OnnxNode])
+
+proc graphAttr(node: OnnxNode, name: string): OnnxGraph =
+  let i = findAttr(node, name)
+  if i < 0 or node.attrs[i].kind != oaGraph or node.attrs[i].g.isNil:
+    tractError("onnx: node '" & node.name & "' missing graph attribute '" & name & "'")
+  result = node.attrs[i].g[]
 
 # ---------------------------------------------------------------------------
 # ONNX op -> typed Op
@@ -490,6 +542,42 @@ proc buildOp(imp: var Importer, node: OnnxNode, opType: string,
     result.axis = int(intAttr(node, "axis", 1))
     result.hasAxis = true
     return
+  of "InstanceNormalization":
+    result = newSimple(okInstanceNorm)
+    result.epsilon = floatAttr(node, "epsilon", 1e-5'f32)
+    return
+  of "ScatterND":
+    result = newSimple(okScatterND)
+    result.mode = strAttr(node, "reduction", "none")
+    return
+  of "ScatterElements":
+    result = newSimple(okScatterElements)
+    result.axis = int(intAttr(node, "axis", 0))
+    result.hasAxis = true
+    result.mode = strAttr(node, "reduction", "none")
+    return
+  of "LSTM":
+    result = newSimple(okLSTM)
+    result.mode = strAttr(node, "direction", "forward")
+    check(intAttr(node, "input_forget", 0) == 0,
+          "onnx: LSTM input_forget=1 is not supported")
+    check(not hasAttr(node, "clip") or floatAttr(node, "clip", 0.0'f32) == 0.0'f32,
+          "onnx: LSTM clip is not supported")
+    return
+  of "RandomNormalLike":
+    result = newSimple(okRandomNormalLike)
+    result.toDType = onnxDType(int32(intAttr(node, "dtype", 1)))
+    result.alpha = floatAttr(node, "mean", 0.0'f32)
+    result.beta = floatAttr(node, "scale", 1.0'f32)
+    if hasAttr(node, "seed"): result.seed = int64(floatAttr(node, "seed", 0.0'f32))
+    return
+  of "RandomUniformLike":
+    result = newSimple(okRandomUniformLike)
+    result.toDType = onnxDType(int32(intAttr(node, "dtype", 1)))
+    result.alpha = floatAttr(node, "low", 0.0'f32)
+    result.beta = floatAttr(node, "high", 1.0'f32)
+    if hasAttr(node, "seed"): result.seed = int64(floatAttr(node, "seed", 0.0'f32))
+    return
   else:
     tractError("onnx: unsupported operator '" & opType & "' (node '" &
                node.name & "')")
@@ -498,9 +586,144 @@ proc buildOp(imp: var Importer, node: OnnxNode, opType: string,
 # Graph import
 # ---------------------------------------------------------------------------
 
+proc mapOutputs(imp: Importer, node: OnnxNode, first: Edge) =
+  for slot in 0 ..< node.outputs.len:
+    let outName = node.outputs[slot]
+    if outName.len == 0: continue
+    imp.names[outName] = Edge(node: first.node, slot: slot)
+
+proc importNodes(imp: var Importer, nodes: seq[OnnxNode]) =
+  for node in nodes:
+    if node.domain.len > 0 and node.domain != "ai.onnx":
+      tractError("onnx: unsupported operator domain '" & node.domain &
+                 "' (node '" & node.name & "')")
+    if node.opType == "Constant":
+      check(node.outputs.len >= 1 and node.outputs[0].len > 0,
+            "onnx: Constant node has no output")
+      let t = constantTensor(node)
+      let e = imp.m.addConst(t, if node.name.len > 0: node.name else: node.outputs[0])
+      imp.names[node.outputs[0]] = e
+      if node.outputs.len > 1:
+        for k in 1..<node.outputs.len:
+          if node.outputs[k].len > 0: imp.names[node.outputs[k]] = e
+      continue
+
+    # Sequence values are lowered to plain tensor edges: SplitToSequence records
+    # its source, SequenceAt becomes Gather along axis, and an append-only
+    # SequenceInsert chain becomes Concat(axis=0) so ConcatFromSequence(axis=0)
+    # over the accumulated 1D chunks is the accumulator itself.
+    if node.opType == "SplitToSequence":
+      let axis = int(intAttr(node, "axis", 0))
+      imp.seqSplits[node.outputs[0]] = (src: node.inputs[0], axis: axis)
+      continue
+    if node.opType == "SequenceEmpty":
+      let dt = onnxDType(int32(intAttr(node, "dtype", 1)))
+      let e = imp.m.addConst(zeros(dt, [0]), node.name)
+      imp.names[node.outputs[0]] = e
+      continue
+    if node.opType == "SequenceAt":
+      var srcName = ""
+      var axis = 0
+      check(findSplitSource(imp, node.inputs[0], srcName, axis),
+            "onnx: SequenceAt on unsupported sequence '" & node.inputs[0] & "'")
+      let srcE = imp.resolveInput(srcName)
+      let idxE = imp.resolveInput(node.inputs[1])
+      let rOp = newOp(okReshape, node.name & "/idx1d")
+      let shapeE = imp.m.addConst(i64Vec1(-1), node.name & "/idx_shape")
+      let flatIdxE = imp.m.addNode(rOp, [idxE, shapeE], 1, node.name & "/idx1d")
+      let gOp = newOp(okGather, node.name)
+      gOp.axis = axis
+      gOp.hasAxis = true
+      gOp.gatherAxis = axis
+      let e = imp.m.addNode(gOp, [srcE, flatIdxE], 1, node.name)
+      imp.mapOutputs(node, e)
+      continue
+    if node.opType == "SequenceInsert":
+      check(node.inputs.len == 2,
+            "onnx: SequenceInsert with explicit position is not supported")
+      let seqE = imp.resolveInput(node.inputs[0])
+      let itemE = imp.resolveInput(node.inputs[1])
+      let cOp = newOp(okConcat, node.name)
+      cOp.axis = 0
+      cOp.hasAxis = true
+      let e = imp.m.addNode(cOp, [seqE, itemE], 1, node.name)
+      imp.mapOutputs(node, e)
+      continue
+    if node.opType == "ConcatFromSequence":
+      check(intAttr(node, "axis", 0) == 0,
+            "onnx: ConcatFromSequence only supports axis=0")
+      imp.names[node.outputs[0]] = imp.resolveInput(node.inputs[0])
+      continue
+
+    var edges = newSeq[Edge](node.inputs.len)
+    for k, inName in node.inputs:
+      edges[k] = imp.resolveInput(inName)
+    let nOut = max(1, node.outputs.len)
+    if node.opType == "If" or node.opType == "Loop":
+      let nodeName = if node.name.len > 0: node.name else: node.opType
+      var subModels: seq[Model]
+      var outerNames: seq[string]
+      if node.opType == "If":
+        let thenG = graphAttr(node, "then_branch")
+        let elseG = graphAttr(node, "else_branch")
+        outerNames = outerRefsOf(thenG, imp)
+        var seen = initHashSet[string]()
+        for nm in outerNames: seen.incl(nm)
+        for nm in outerRefsOf(elseG, imp):
+          if nm notin seen:
+            seen.incl(nm)
+            outerNames.add nm
+        subModels = @[importSubModel(thenG, imp, outerNames),
+                     importSubModel(elseG, imp, outerNames)]
+      else:
+        let bodyG = graphAttr(node, "body")
+        let nCarried = node.inputs.len - 2
+        check(nCarried >= 0 and bodyG.inputs.len == 2 + nCarried,
+              "onnx: Loop formal carried inputs mismatch")
+        outerNames = outerRefsOf(bodyG, imp)
+        subModels = @[importSubModel(bodyG, imp, outerNames)]
+      for nm in outerNames: edges.add imp.resolveInput(nm)
+      let op = newOp(if node.opType == "If": okIf else: okLoop, nodeName)
+      let first = imp.m.addNode(op, edges, nOut, nodeName)
+      imp.m.nodes[first.node].subModels = subModels
+      imp.mapOutputs(node, first)
+      continue
+
+    let op = imp.buildOp(node, node.opType, edges, nOut)
+    let first = imp.newNode(op, edges, nOut, node)
+    imp.mapOutputs(node, first)
+
+proc importSubModel(g: OnnxGraph, parent: Importer,
+                    outerNames: seq[string]): Model =
+  var subImp = Importer(m: newModel(), names: initTable[string, Edge](),
+                        opset: parent.opset, parent: parent,
+                        seqSplits: initTable[string, tuple[src: string, axis: int]]())
+  for init in g.initializers:
+    let e = subImp.m.addConst(init.tensor, init.name)
+    subImp.names[init.name] = e
+  let placeholder = Fact(dtype: dtF32, dims: @[])
+  for vi in g.inputs:
+    let e = subImp.m.addInput(vi.name, placeholder)
+    subImp.names[vi.name] = e
+  for name in outerNames:
+    if subImp.names.hasKey(name): continue
+    let e = subImp.m.addInput(name, placeholder)
+    subImp.names[name] = e
+
+  importNodes(subImp, g.nodes)
+
+  let m = subImp.m
+  for vi in g.outputs:
+    check(subImp.names.hasKey(vi.name),
+          "onnx: subgraph output '" & vi.name & "' is not produced")
+    m.outputs.add subImp.names[vi.name]
+    m.outputNames.add vi.name
+  result = m
+
 proc importOnnxModel(om: OnnxModel): Model =
   var imp = Importer(m: newModel(), names: initTable[string, Edge](),
-                     opset: om.opsetVersion)
+                     opset: om.opsetVersion,
+                     seqSplits: initTable[string, tuple[src: string, axis: int]]())
   let g = om.graph
 
   for init in g.initializers:
@@ -517,31 +740,7 @@ proc importOnnxModel(om: OnnxModel): Model =
     let e = imp.m.addInput(vi.name, f)
     imp.names[vi.name] = e
 
-  for node in g.nodes:
-    if node.domain.len > 0 and node.domain != "ai.onnx":
-      tractError("onnx: unsupported operator domain '" & node.domain &
-                 "' (node '" & node.name & "')")
-    if node.opType == "Constant":
-      check(node.outputs.len >= 1 and node.outputs[0].len > 0,
-            "onnx: Constant node has no output")
-      let t = constantTensor(node)
-      let e = imp.m.addConst(t, if node.name.len > 0: node.name else: node.outputs[0])
-      imp.names[node.outputs[0]] = e
-      if node.outputs.len > 1:
-        for k in 1..<node.outputs.len:
-          if node.outputs[k].len > 0: imp.names[node.outputs[k]] = e
-      continue
-
-    var edges = newSeq[Edge](node.inputs.len)
-    for k, inName in node.inputs:
-      edges[k] = imp.resolveInput(inName)
-    let nOut = max(1, node.outputs.len)
-    let op = imp.buildOp(node, node.opType, edges, nOut)
-    let first = imp.newNode(op, edges, nOut, node)
-    for slot in 0..<node.outputs.len:
-      let outName = node.outputs[slot]
-      if outName.len == 0: continue
-      imp.names[outName] = Edge(node: first.node, slot: slot)
+  importNodes(imp, g.nodes)
 
   for vi in g.outputs:
     check(imp.names.hasKey(vi.name),
@@ -598,8 +797,12 @@ proc setInputFacts*(im: InferenceModel, facts: openArray[Fact]): void =
     im.model.setInputFact(i, f)
   im.analysed = false
 
-proc analyse*(im: InferenceModel): void =
+proc analyse*(im: InferenceModel, checkRanks = true): void =
   ## Run shape / dtype inference and verify the declared graph outputs.
+  ## `checkRanks = false` allows dynamic-shape graphs where symbolic dimension
+  ## approximations prevent static unit-axis elimination (e.g. rank-changing
+  ## Squeeze driven by shape guards) to skip the static output rank assertion;
+  ## runtime evaluation still computes concrete output shapes dynamically.
   im.model.inferModelFacts()
   let g = im.onnx.graph
   check(g.outputs.len == im.model.outputs.len, "output count mismatch")
@@ -608,9 +811,9 @@ proc analyse*(im: InferenceModel): void =
     if vi.hasType:
       check(f.dtype == vi.elemType, "output '" & vi.name & "' dtype mismatch: declared " &
             $vi.elemType & ", inferred " & $f.dtype)
-    if vi.hasShape:
-      # Ranks are structural; concrete dims are trusted from inference because
-      # callers are allowed to override input facts (e.g. dynamic batch size).
+    if vi.hasShape and checkRanks:
+      # Ranks are structural for concrete inputs; concrete dims are trusted from
+      # inference because callers may override input facts (e.g. dynamic batch).
       check(f.dims.len == vi.dims.len, "output '" & vi.name & "' rank mismatch: declared " &
             $vi.dims.len & ", inferred " & $f.dims.len)
   im.analysed = true

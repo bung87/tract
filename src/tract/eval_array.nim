@@ -642,5 +642,71 @@ proc evalResize*(op: Op, inputs: openArray[Tensor]): Tensor =
     return cur.convertTo(inputs[0].dtype)
   cur
 
+proc evalScatterND*(op: Op, inputs: openArray[Tensor]): Tensor =
+  let data = inputs[0]
+  let idx = inputs[1]
+  let updates = inputs[2]
+  let rank = data.shape.len
+  let idxRank = idx.shape.len
+  check(idxRank >= 1, "ScatterND: indices must have rank >= 1")
+  let indexDepth = idx.shape[^1]
+  check(indexDepth >= 1 and indexDepth <= rank,
+        "ScatterND: invalid index depth " & $indexDepth & " for data rank " & $rank)
+  let outerCount = prodInts(idx.shape[0 ..< idxRank - 1])
+  let sliceLen = prodInts(data.shape[indexDepth ..< rank])
+  check(updates.numel == outerCount * sliceLen,
+        "ScatterND: updates size mismatch: expected " &
+        $(outerCount * sliceLen) & ", got " & $updates.numel)
+  result = fromRawBytes(data.dtype, data.shape, data.data)
+  let elemSize = dtypeSize(data.dtype)
+  let dStrides = strides(data)
+  let indices = intsOf(idx)
+  let copyBytes = sliceLen * elemSize
+  for q in 0 ..< outerCount:
+    var base = 0
+    for k in 0 ..< indexDepth:
+      var iv = int(indices[q * indexDepth + k])
+      if iv < 0: iv += data.shape[k]
+      check(iv >= 0 and iv < data.shape[k],
+            "ScatterND: index " & $iv & " out of bounds on axis " & $k)
+      base += iv * dStrides[k]
+    check(op.mode in ["", "none"],
+          "ScatterND: unsupported reduction '" & op.mode & "'")
+    if copyBytes > 0:
+      copyMem(addr result.data[base * elemSize],
+              unsafeAddr updates.data[q * copyBytes], copyBytes)
+
+
+proc evalScatterElements*(op: Op, inputs: openArray[Tensor]): Tensor =
+  let data = inputs[0]
+  let idx = inputs[1]
+  let updates = inputs[2]
+  check(op.mode in ["", "none"],
+        "ScatterElements: unsupported reduction '" & op.mode & "'")
+  let rank = data.shape.len
+  check(idx.shape.len == rank and updates.shape == idx.shape,
+        "ScatterElements: indices and updates must share data rank")
+  let axis = normalizeAxis(if op.hasAxis: op.axis else: 0, rank)
+  let indices = intsOf(idx)
+  let elemSize = dtypeSize(data.dtype)
+  let dStrides = strides(data)
+  result = fromRawBytes(data.dtype, data.shape, data.data)
+  let n = idx.numel
+  var coords = newSeq[int](rank)
+  for i in 0 ..< n:
+    decodeCoords(i, idx.shape, coords)
+    var target = int(indices[i])
+    if target < 0: target += data.shape[axis]
+    check(target >= 0 and target < data.shape[axis],
+          "ScatterElements: index " & $target & " out of bounds on axis " & $axis)
+    var flat = 0
+    for d in 0 ..< rank:
+      let c = if d == axis: target else: coords[d]
+      check(c < data.shape[d], "ScatterElements: non-axis index out of bounds")
+      flat += c * dStrides[d]
+    if elemSize > 0:
+      copyMem(addr result.data[flat * elemSize], unsafeAddr updates.data[i * elemSize],
+              elemSize)
+
 
 {.pop.}
