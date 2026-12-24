@@ -35,23 +35,32 @@ when defined(macosx):
   proc dlsym(handle: pointer, symbol: cstring): pointer {.importc, header: "<dlfcn.h>".}
 
   type BlasSetThreadingProc = proc(mode: cuint): cint {.cdecl, gcsafe.}
+  type BlasGetThreadingProc = proc(): cuint {.cdecl, gcsafe.}
 
-  proc resolveSetThreading(): pointer =
-    ## Resolve `BLASSetThreading` (macOS 15+) dynamically so binaries also run
-    ## on older macOS versions where the symbol may be absent.
+  proc resolveBlasSym(symName: cstring): pointer =
+    ## Resolve Accelerate threading symbols dynamically so binaries also run
+    ## on older macOS versions where they may be absent.
     let h = dlopen("/System/Library/Frameworks/Accelerate.framework/Accelerate", 2)
     if h != nil:
-      let sym = dlsym(h, "BLASSetThreading")
-      if sym != nil:
-        return sym
-    nil
+      result = dlsym(h, symName)
 
   # Resolved once on the main thread during program startup; read-only after.
-  var gBlasSetThreading: pointer = resolveSetThreading()
+  var gBlasSetThreading: pointer = resolveBlasSym("BLASSetThreading")
+  var gBlasGetThreading: pointer = resolveBlasSym("BLASGetThreading")
 
   proc setThreadLocalBlas(p: pointer, mode: cuint) {.inline, gcsafe.} =
     if p != nil:
       discard cast[BlasSetThreadingProc](p)(mode)
+
+  proc amxSaveBlasThreading*(): int {.inline, gcsafe.} =
+    if gBlasGetThreading != nil:
+      result = int(cast[BlasGetThreadingProc](gBlasGetThreading)())
+    else:
+      result = 0
+
+  proc amxRestoreBlasThreading*(mode: int) {.inline, gcsafe.} =
+    if gBlasSetThreading != nil and mode >= 0:
+      setThreadLocalBlas(gBlasSetThreading, cuint(mode))
 
   template epiValA(v, idx: untyped, ACT: static int, ADD: static bool, lo, hi, sp: untyped): untyped =
     block:
@@ -94,7 +103,9 @@ when defined(macosx):
   proc amxSliceChunk[ACT: static int; ADD: static bool](
       arg: pointer, chunk, nChunks: int) {.nimcall, gcsafe.} =
     let j = cast[ptr AmxGemmJob](arg)
+    let prevMode = amxSaveBlasThreading()
     setThreadLocalBlas(gBlasSetThreading, 1)
+    defer: amxRestoreBlasThreading(prevMode)
     if j.splitCols:
       let colBlocks = (j.HW + 15) div 16
       let c0 = ((chunk * colBlocks) div nChunks) * 16
@@ -167,6 +178,8 @@ when defined(macosx):
     # Main-thread cblas: thread-local single-threaded BLAS when honouring
     # single-thread execution (or when supported); otherwise Accelerate's
     # default threading on main thread only (no outer parallelFor).
+    let prevMode = amxSaveBlasThreading()
+    defer: amxRestoreBlasThreading(prevMode)
     if gBlasSetThreading != nil:
       setThreadLocalBlas(gBlasSetThreading, 1)
     for n in 0..<N:
@@ -218,7 +231,9 @@ when defined(macosx):
     let curOW = ow1 - ow0
     if curOW <= 0: return
 
+    let prevMode = amxSaveBlasThreading()
     setThreadLocalBlas(gBlasSetThreading, 1)
+    defer: amxRestoreBlasThreading(prevMode)
 
     let needColFloats = j.K * curOW
     let needOutFloats = j.OC * curOW
@@ -377,9 +392,11 @@ when defined(macosx):
                cfloat(alpha), a, cint(lda), b, cint(ldb),
                cfloat(beta), c, cint(n))
 
-  proc amxSgemvRowMajor*(m, n: int, a, x, y: pointer) {.inline, gcsafe.} =
-    ## y (len m) = A (m x n row-major) * x (len n), overwriting y.
-    cblasSgemv(CblasRowMajor, CblasNoTrans, cint(m), cint(n),
-               1.0, a, cint(n), x, 1, 0.0, y, 1)
+  proc amxSgemvRowMajor*(m, n: int, a, x, y: pointer, trans = false) {.inline, gcsafe.} =
+    ## Stored A is m x n row-major. `trans = false`: y(len m) = A * x(len n);
+    ## `trans = true`: y(len n) = A^T * x(len m). Overwrites y.
+    let ta = if trans: CblasTrans else: CblasNoTrans
+    cblasSgemv(CblasRowMajor, cint(ta), cint(m), cint(n),
+               1.0'f32, a, cint(n), x, 1.cint, 0.0'f32, y, 1.cint)
 
   proc amxAvailable*(): bool = gBlasSetThreading != nil

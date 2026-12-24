@@ -5,6 +5,8 @@ import errors, dtype, tensor, op, shapes
 import eval_math, parallel
 when defined(macosx) and not defined(tractNoAmx):
   import amx
+when defined(posix) and not defined(tractNoConvBlas) and not defined(tractNoBlas):
+  import sysblas
 
 # Let LLVM fuse `acc += w * x` into vector FMA instructions (aarch64 `fmla.4s`).
 {.passC: "-ffp-contract=fast".}
@@ -15,11 +17,11 @@ template epiVal(v, idx: untyped, ACT: static int, ADD: static bool, lo, hi, sp: 
   ## `sp[idx]`, then optional activation. `ACT`/`ADD` are compile-time
   ## constants so unused branches vanish before the store loop is vectorized.
   block:
-    var r: T = v
+    var r = v
     when ADD:
       r = r + sp[idx]
     when ACT == 1:
-      if r < T(0): r = T(0)
+      if r < 0: r = 0
     elif ACT == 2:
       if r < lo: r = lo
       elif r > hi: r = hi
@@ -363,29 +365,151 @@ proc gemv1x1Kernel[T](xp, wp, bp, outp, sp: ptr UncheckedArray[T],
     of 2: launch(T, 2, false)
     else: launch(T, 0, false)
 
+when defined(posix) and not defined(tractNoConvBlas) and not defined(tractNoBlas):
+  type SysConv1x1Job = object
+    xp, wp, bp, outp, sp: ptr UncheckedArray[float32]
+    N, IC, OC, HW: int
+    lo, hi: float32
+
+  proc sysConvEpiBlock[ACT: static int; ADD: static bool](
+      outp, bp, sp: ptr UncheckedArray[float32],
+      OC, HW, r0, r1: int, lo, hi: float32) {.gcsafe.} =
+    if ACT == 0 and not ADD and bp == nil: return
+    for row in r0 ..< r1:
+      let b = if bp != nil: bp[row mod OC] else: 0.0'f32
+      let base = row * HW
+      for i in 0 ..< HW:
+        let v = outp[base + i] + b
+        outp[base + i] = epiVal(v, base + i, ACT, ADD, lo, hi, sp)
+
+  proc sysConv1x1Slice[ACT: static int; ADD: static bool](
+      arg: pointer, chunk, nChunks: int) {.nimcall, gcsafe.} =
+    let j = cast[ptr SysConv1x1Job](arg)
+    sysblas.sysBlasWorkerSingleThread()
+    let totalRows = j.N * j.OC
+    let rowBlocks = (totalRows + 15) div 16
+    let r0 = ((chunk * rowBlocks) div nChunks) * 16
+    let r1 = min(totalRows, ((chunk + 1) * rowBlocks) div nChunks * 16)
+    if r1 <= r0: return
+    var r = r0
+    while r < r1:
+      let n = r div j.OC
+      let nEnd = min(r1, (n + 1) * j.OC)
+      let oc0 = r - n * j.OC
+      let m = nEnd - r
+      sysblas.sysSgemmRowMajorLd(m, j.HW, j.IC,
+        addr j.wp[oc0 * j.IC], addr j.xp[n * j.IC * j.HW], addr j.outp[r * j.HW],
+        j.IC, j.HW, j.HW, false, false, 1.0'f32, 0.0'f32)
+      r = nEnd
+    sysConvEpiBlock[ACT, ADD](j.outp, j.bp, j.sp, j.OC, j.HW, r0, r1, j.lo, j.hi)
+
+  proc sysConvEpiColsBand[ACT: static int; ADD: static bool](
+      j: ptr SysConv1x1Job, c0, c1: int) {.gcsafe.} =
+    if ACT == 0 and not ADD and j.bp == nil: return
+    for n in 0 ..< j.N:
+      for oc in 0 ..< j.OC:
+        let b = if j.bp != nil: j.bp[oc] else: 0.0'f32
+        let base = (n * j.OC + oc) * j.HW
+        for i in c0 ..< c1:
+          let v = j.outp[base + i] + b
+          j.outp[base + i] = epiVal(v, base + i, ACT, ADD, j.lo, j.hi, j.sp)
+
+  proc sysConv1x1SliceCols[ACT: static int; ADD: static bool](
+      arg: pointer, chunk, nChunks: int) {.nimcall, gcsafe.} =
+    let j = cast[ptr SysConv1x1Job](arg)
+    sysblas.sysBlasWorkerSingleThread()
+    let colBlocks = (j.HW + 15) div 16
+    let c0 = ((chunk * colBlocks) div nChunks) * 16
+    let c1 = min(j.HW, ((chunk + 1) * colBlocks) div nChunks * 16)
+    if c1 <= c0: return
+    for n in 0 ..< j.N:
+      sysblas.sysSgemmRowMajorLd(j.OC, c1 - c0, j.IC,
+        unsafeAddr j.wp[0], addr j.xp[n * j.IC * j.HW + c0],
+        addr j.outp[n * j.OC * j.HW + c0], j.IC, j.HW, j.HW,
+        false, false, 1.0'f32, 0.0'f32)
+    sysConvEpiColsBand[ACT, ADD](j, c0, c1)
+
+  proc sysConv1x1Dispatch(xp, wp, bp, outp, sp: ptr UncheckedArray[float32],
+                          N, IC, OC, HW: int, act: int, add: bool,
+                          lo, hi: float32): bool =
+    if not systemBlasAvailable() or N <= 0 or OC <= 0 or IC <= 0 or HW <= 0:
+      return false
+    let work = int64(N) * int64(OC) * int64(IC) * int64(HW)
+    if work < 65_536: return false
+    let nt = threadCount()
+    let totalRows = N * OC
+    let colBlocks = (HW + 15) div 16
+    let rowBlocks = (totalRows + 15) div 16
+    let canSplitCols = HW >= 256 and colBlocks >= nt
+    # On macOS our custom 4x16 conv kernel beats outer-parallel BLAS slices on
+    # multi-core runs, whereas single-threaded BLAS wins for main-thread slices
+    # and single-threaded runs. On other POSIX platforms outer-parallel OpenBLAS
+    # is used whenever threading control is available.
+    when defined(macosx):
+      if nt > 1 and work >= 500_000: return false
+      let canParallel = false
+    else:
+      let canParallel = nt > 1 and sysblas.sysBlasHasThreadControl() and work >= 262_144 and
+                        (if canSplitCols: colBlocks >= nt else: rowBlocks >= nt)
+    template runSlice(A: static int, D: static bool) =
+      if canParallel:
+        var j = SysConv1x1Job(xp: xp, wp: wp, bp: bp, outp: outp, sp: sp,
+                              N: N, IC: IC, OC: OC, HW: HW, lo: lo, hi: hi)
+        let tok = sysblas.sysBlasBeginParallel()
+        if canSplitCols:
+          parallelFor(nt, sysConv1x1SliceCols[A, D], addr j)
+        else:
+          parallelFor(nt, sysConv1x1Slice[A, D], addr j)
+        sysblas.sysBlasEndParallel(tok)
+        return true
+      else:
+        let tok = sysblas.sysBlasBeginParallel()
+        for n in 0 ..< N:
+          sysblas.sysSgemmRowMajor(OC, HW, IC, unsafeAddr wp[0],
+            addr xp[n * IC * HW], addr outp[n * OC * HW], false, false, 1.0'f32, 0.0'f32)
+        sysConvEpiBlock[A, D](outp, bp, sp, OC, HW, 0, totalRows, lo, hi)
+        sysblas.sysBlasEndParallel(tok)
+        return true
+    if add:
+      case act
+      of 1: runSlice(1, true)
+      of 2: runSlice(2, true)
+      else: runSlice(0, true)
+    else:
+      case act
+      of 1: runSlice(1, false)
+      of 2: runSlice(2, false)
+      else: runSlice(0, false)
+
 proc conv1x1Kernel[T](xp, wp, bp, outp, sp: ptr UncheckedArray[T],
                       N, IC, OC, HW: int, act: int, add: bool, lo, hi: T) =
+  var handled = false
   when defined(macosx) and not defined(tractNoAmx):
     when T is float32:
       amx1x1Dispatch(xp, wp, bp, outp, sp, N, IC, OC, HW, act, add, lo, hi)
-      return
-  if HW == 1:
-    # For N > 1 batches with HW == 1, channels of batch n are contiguous in xp
-    # (stride IC per batch row) and weights repeat; handle general N via the
-    # GEMV path per batch (fast path for the common N == 1).
-    if N == 1:
-      gemv1x1Kernel[T](xp, wp, bp, outp, sp, IC, OC, act, add, lo, hi)
-      return
-  if add:
-    case act
-    of 1: conv1x1Launch[T, 1, true](xp, wp, bp, outp, sp, N, IC, OC, HW, lo, hi)
-    of 2: conv1x1Launch[T, 2, true](xp, wp, bp, outp, sp, N, IC, OC, HW, lo, hi)
-    else: conv1x1Launch[T, 0, true](xp, wp, bp, outp, sp, N, IC, OC, HW, lo, hi)
+      handled = true
   else:
-    case act
-    of 1: conv1x1Launch[T, 1, false](xp, wp, bp, outp, sp, N, IC, OC, HW, lo, hi)
-    of 2: conv1x1Launch[T, 2, false](xp, wp, bp, outp, sp, N, IC, OC, HW, lo, hi)
-    else: conv1x1Launch[T, 0, false](xp, wp, bp, outp, sp, N, IC, OC, HW, lo, hi)
+    when defined(posix) and not defined(tractNoConvBlas) and not defined(tractNoBlas):
+      when T is float32:
+        handled = sysConv1x1Dispatch(xp, wp, bp, outp, sp, N, IC, OC, HW, act, add, lo, hi)
+  if not handled:
+    if HW == 1:
+      # For N > 1 batches with HW == 1, channels of batch n are contiguous in xp
+      # (stride IC per batch row) and weights repeat; handle general N via the
+      # GEMV path per batch (fast path for the common N == 1).
+      if N == 1:
+        gemv1x1Kernel[T](xp, wp, bp, outp, sp, IC, OC, act, add, lo, hi)
+        return
+    if add:
+      case act
+      of 1: conv1x1Launch[T, 1, true](xp, wp, bp, outp, sp, N, IC, OC, HW, lo, hi)
+      of 2: conv1x1Launch[T, 2, true](xp, wp, bp, outp, sp, N, IC, OC, HW, lo, hi)
+      else: conv1x1Launch[T, 0, true](xp, wp, bp, outp, sp, N, IC, OC, HW, lo, hi)
+    else:
+      case act
+      of 1: conv1x1Launch[T, 1, false](xp, wp, bp, outp, sp, N, IC, OC, HW, lo, hi)
+      of 2: conv1x1Launch[T, 2, false](xp, wp, bp, outp, sp, N, IC, OC, HW, lo, hi)
+      else: conv1x1Launch[T, 0, false](xp, wp, bp, outp, sp, N, IC, OC, HW, lo, hi)
 
 proc conv3x3Range[T; ACT: static int; ADD: static bool](xp, wp, bp, outp, sp: ptr UncheckedArray[T],
                      N, IC, IH, IW, OC, OH, OW: int,

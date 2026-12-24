@@ -115,20 +115,47 @@ proc sanitize(name: string): string =
   for ch in name:
     if ch in {'a'..'z', 'A'..'Z', '0'..'9'}: result.add ch else: result.add '_'
 
-proc getFloatArg(args: seq[string], key: string, defaultVal: string): string =
+proc getStrArg(args: seq[string], key: string, defaultVal: string): string =
   result = defaultVal
   for i in 0 ..< args.len:
     if args[i] == key and i + 1 < args.len:
       result = args[i + 1]
       return
 
+template measureAdaptive(warmupN, minRunsN: int, minMsVal: float64, body: untyped):
+    tuple[med, mn: float64, iters: int] =
+  ## Runs at least minRunsN iterations and keeps timing until total measured time
+  ## reaches minMsVal, bounded by max(minRunsN, 20000) iterations and a 4x minMs
+  ## wall-time budget after minRunsN so tiny kernels still get stable medians.
+  for i in 0 ..< warmupN:
+    body
+  var timesMs: seq[float64] = @[]
+  var totalMs = 0.0
+  let maxIters = max(minRunsN, 20_000)
+  let maxWallNs = int64(minMsVal * 4.0 * 1_000_000.0)
+  let startT = getMonoTime()
+  var it = 0
+  while true:
+    let t0 = getMonoTime()
+    body
+    let dt = (getMonoTime() - t0).inNanoseconds.float64 / 1e6
+    timesMs.add dt
+    totalMs += dt
+    inc it
+    if it >= minRunsN and totalMs >= minMsVal: break
+    if it >= maxIters: break
+    if it >= minRunsN and (getMonoTime() - startT).inNanoseconds >= maxWallNs: break
+  timesMs.sort()
+  (timesMs[timesMs.len div 2], timesMs[0], timesMs.len)
+
 proc main() =
   let args = commandLineParams()
-  let runsDefault = parseInt(getFloatArg(args, "--runs", "40"))
-  let warmupDefault = parseInt(getFloatArg(args, "--warmup", "8"))
-  let saveRefDir = getFloatArg(args, "--save-ref", "")
-  let checkRefDir = getFloatArg(args, "--check-ref", "")
-  let outJson = getFloatArg(args, "--out", "")
+  let runsDefault = parseInt(getStrArg(args, "--runs", "40"))
+  let warmupDefault = parseInt(getStrArg(args, "--warmup", "8"))
+  let minMs = parseFloat(getStrArg(args, "--min-ms", "250"))
+  let saveRefDir = getStrArg(args, "--save-ref", "")
+  let checkRefDir = getStrArg(args, "--check-ref", "")
+  let outJson = getStrArg(args, "--out", "")
   if saveRefDir.len > 0: createDir(saveRefDir)
   if checkRefDir.len > 0 and not dirExists(checkRefDir):
     quit("check-ref directory does not exist: " & checkRefDir)
@@ -157,8 +184,9 @@ proc main() =
   # Graph-level builders need inputs matching their internal const shapes:
   # wrap Model input lookup by storing the inputs on the model via a helper.
   proc addGraphWithInputs(name: string, builder: proc(): Model,
-                          inputTensors: seq[Tensor], runs = 25) =
-    cases.add BenchCase(name: name, warmup: 6, runs: runs,
+                          inputTensors: seq[Tensor], runs = runsDefault,
+                          warmup = warmupDefault) =
+    cases.add BenchCase(name: name, warmup: warmup, runs: runs,
                         isGraph: true, buildGraph: builder,
                         constInputs: inputTensors)
 
@@ -188,6 +216,7 @@ proc main() =
     @[fillRand([1, 197, 768], 5), fillRand([1, 197, 768], 6)])
 
   var report = newJObject()
+  report["nimVersion"] = %NimVersion
   report["threads"] = %threadCount()
   var arr = newJArray()
   for c in cases:
@@ -236,17 +265,12 @@ proc main() =
           if f.isFullyConcrete and f.dtype != dtBool:
             estBytes += f.concreteShape.foldl(a * b, 1) * dtypeSize(f.dtype)
       var acc: seq[Tensor]
-      for i in 0 ..< c.warmup: acc = runModel(optModel, c.constInputs)
-      var timesMs: seq[float64] = @[]
-      for i in 0 ..< c.runs:
-        let t0 = getMonoTime()
+      let m = measureAdaptive(c.warmup, c.runs, minMs):
         acc = runModel(optModel, c.constInputs)
-        timesMs.add((getMonoTime() - t0).inNanoseconds.float64 / 1e6)
-      timesMs.sort()
-      let median = timesMs[timesMs.len div 2]
-      let mn = timesMs[0]
+      let median = m.med
+      let mn = m.mn
       echo "GRAPH ", c.name, " median=", formatFloat(median, ffDecimal, 3),
-           " ms min=", formatFloat(mn, ffDecimal, 3),
+           " ms min=", formatFloat(mn, ffDecimal, 3), " iters=", m.iters,
            " nodes=", computeNodes, " estAllocMB=", formatFloat(estBytes.float64 / 1e6, ffDecimal, 2),
            " maxAbsVsUnfused=", formatFloat(maxAbs, ffScientific, 2), " relL2=", formatFloat(relL2, ffScientific, 2)
       var item = newJObject()
@@ -254,6 +278,7 @@ proc main() =
       item["kind"] = %"graph"
       item["median_ms"] = %median
       item["min_ms"] = %mn
+      item["iters"] = %m.iters
       item["compute_nodes"] = %computeNodes
       item["est_alloc_mb"] = %(estBytes.float64 / 1e6)
       item["max_abs_vs_unfused"] = %maxAbs
@@ -281,23 +306,20 @@ proc main() =
       if saveRefDir.len > 0:
         saveNpy(outs[0], saveRefDir / sanitize(c.name) & "_0.npy")
       var acc: seq[Tensor]
-      for i in 0 ..< c.warmup: acc = evalOp(op, c.constInputs, 1)
-      var timesMs: seq[float64] = @[]
-      for i in 0 ..< c.runs:
-        let t0 = getMonoTime()
+      let m = measureAdaptive(c.warmup, c.runs, minMs):
         acc = evalOp(op, c.constInputs, 1)
-        timesMs.add((getMonoTime() - t0).inNanoseconds.float64 / 1e6)
-      timesMs.sort()
-      let median = timesMs[timesMs.len div 2]
-      let mn = timesMs[0]
+      let median = m.med
+      let mn = m.mn
       let outMB = outs[0].byteSize.float64 / 1e6
       echo "KERNEL ", c.name, " median=", formatFloat(median, ffDecimal, 3),
-           " ms min=", formatFloat(mn, ffDecimal, 3), " outMB=", formatFloat(outMB, ffDecimal, 3)
+           " ms min=", formatFloat(mn, ffDecimal, 3), " iters=", m.iters,
+           " outMB=", formatFloat(outMB, ffDecimal, 3)
       var item = newJObject()
       item["name"] = %c.name
       item["kind"] = %"kernel"
       item["median_ms"] = %median
       item["min_ms"] = %mn
+      item["iters"] = %m.iters
       item["compute_nodes"] = %1
       item["est_alloc_mb"] = %outMB
       arr.add item

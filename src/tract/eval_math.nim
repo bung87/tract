@@ -6,6 +6,7 @@ when defined(macosx) and not defined(tractNoAmx):
 when defined(posix):
   import sysblas
 
+{.passC: "-ffp-contract=fast".}
 {.push boundChecks: off, overflowChecks: off, rangeChecks: off.}
 
 template withElemType*(dt: DType, body: untyped) =
@@ -985,24 +986,311 @@ proc matMul2DKernel[T](A, B, C: ptr UncheckedArray[T],
       for n in 0..<N:
         C[cRow + n] = C[cRow + n] + av * B[bRow + n]
 
+type
+  PureGemmJob = object
+    ap, bp, dp: ptr UncheckedArray[float32]
+    aOffs, bOffs: ptr UncheckedArray[int]
+    M, N, K, aStrideM, aStrideK, blocksPerBatch, totalUnits: int
+    alpha: float32
+    bias: ptr UncheckedArray[float32]
+    act: uint8
+
+proc gemmTileFull(j: ptr PureGemmJob, aBase, bOff, n0, dBase: int) {.inline, gcsafe.} =
+  ## One 4x16 tile. Accumulators live on the stack so they cannot alias input
+  ## pointers and the 16-wide inner loops vectorize to SIMD FMA instructions.
+  let N = j.N
+  var c0 {.noinit.}: array[16, float32]
+  var c1 {.noinit.}: array[16, float32]
+  var c2 {.noinit.}: array[16, float32]
+  var c3 {.noinit.}: array[16, float32]
+  for c in 0 ..< 16:
+    c0[c] = 0.0'f32; c1[c] = 0.0'f32; c2[c] = 0.0'f32; c3[c] = 0.0'f32
+  let sm = j.aStrideM
+  let sk = j.aStrideK
+  let ap = j.ap
+  let bp = j.bp
+  var k = 0
+  while k + 2 <= j.K:
+    let b0 = bOff + k * N + n0
+    let b1 = b0 + N
+    let p0 = aBase + k * sk
+    let p1 = p0 + sk
+    let av00 = ap[p0]; let av01 = ap[p1]
+    let av10 = ap[p0 + sm]; let av11 = ap[p1 + sm]
+    let av20 = ap[p0 + 2*sm]; let av21 = ap[p1 + 2*sm]
+    let av30 = ap[p0 + 3*sm]; let av31 = ap[p1 + 3*sm]
+    for c in 0 ..< 16:
+      let b_0 = bp[b0 + c]
+      let b_1 = bp[b1 + c]
+      c0[c] = (c0[c] + av00 * b_0) + av01 * b_1
+      c1[c] = (c1[c] + av10 * b_0) + av11 * b_1
+      c2[c] = (c2[c] + av20 * b_0) + av21 * b_1
+      c3[c] = (c3[c] + av30 * b_0) + av31 * b_1
+    k += 2
+  while k < j.K:
+    let b0 = bOff + k * N + n0
+    let p0 = aBase + k * sk
+    let av0 = ap[p0]
+    let av1 = ap[p0 + sm]
+    let av2 = ap[p0 + 2*sm]
+    let av3 = ap[p0 + 3*sm]
+    for c in 0 ..< 16:
+      let bv = bp[b0 + c]
+      c0[c] = c0[c] + av0 * bv
+      c1[c] = c1[c] + av1 * bv
+      c2[c] = c2[c] + av2 * bv
+      c3[c] = c3[c] + av3 * bv
+    inc k
+  var sb: array[16, float32]
+  if j.bias != nil:
+    for c in 0 ..< 16: sb[c] = j.bias[n0 + c]
+  let alpha = j.alpha
+  let dp = j.dp
+  let d0 = dBase + n0
+  if j.act == 3'u8:
+    for c in 0 ..< 16:
+      dp[d0 + c] = geluExactF32Val(alpha * c0[c] + sb[c])
+      dp[d0 + N + c] = geluExactF32Val(alpha * c1[c] + sb[c])
+      dp[d0 + 2*N + c] = geluExactF32Val(alpha * c2[c] + sb[c])
+      dp[d0 + 3*N + c] = geluExactF32Val(alpha * c3[c] + sb[c])
+  else:
+    for c in 0 ..< 16:
+      dp[d0 + c] = alpha * c0[c] + sb[c]
+      dp[d0 + N + c] = alpha * c1[c] + sb[c]
+      dp[d0 + 2*N + c] = alpha * c2[c] + sb[c]
+      dp[d0 + 3*N + c] = alpha * c3[c] + sb[c]
+
+proc gemmTileEdge(j: ptr PureGemmJob, aBase, bOff, n0, dBase: int,
+                  validRows, validCols: int) {.gcsafe.} =
+  ## Handles partial tiles (row tails or column tails) without out-of-bounds
+  ## loads or stores by staging inputs through stack buffers.
+  let N = j.N
+  var c0, c1, c2, c3: array[16, float32]
+  let sm = j.aStrideM
+  let sk = j.aStrideK
+  let ap = j.ap
+  let bp = j.bp
+  for k in 0 ..< j.K:
+    let b0 = bOff + k * N + n0
+    var bb: array[16, float32]
+    for c in 0 ..< validCols: bb[c] = bp[b0 + c]
+    for c in validCols ..< 16: bb[c] = 0.0'f32
+    let p0 = aBase + k * sk
+    let av0 = (if validRows > 0: ap[p0] else: 0.0'f32)
+    let av1 = (if validRows > 1: ap[p0 + sm] else: 0.0'f32)
+    let av2 = (if validRows > 2: ap[p0 + 2*sm] else: 0.0'f32)
+    let av3 = (if validRows > 3: ap[p0 + 3*sm] else: 0.0'f32)
+    for c in 0 ..< 16:
+      let bv = bb[c]
+      c0[c] = c0[c] + av0 * bv
+      c1[c] = c1[c] + av1 * bv
+      c2[c] = c2[c] + av2 * bv
+      c3[c] = c3[c] + av3 * bv
+  let alpha = j.alpha
+  let act = j.act
+  let dp = j.dp
+  for r in 0 ..< validRows:
+    let dRow = dBase + r * N + n0
+    for c in 0 ..< validCols:
+      var v = alpha * (if r == 0: c0[c] elif r == 1: c1[c] elif r == 2: c2[c] else: c3[c])
+      if j.bias != nil: v = v + j.bias[n0 + c]
+      if act == 3'u8: v = geluExactF32Val(v)
+      dp[dRow + c] = v
+
+proc pureGemmBlockRange(j: ptr PureGemmJob, u0, u1: int) {.gcsafe.} =
+  ## Units are ordered (batch, 256-col B panel, 4-row block) so consecutive units
+  ## reuse one B panel from L2 cache across the M rows instead of re-streaming B.
+  let rowBlocksPerPanel = (j.M + 3) div 4
+  for u in u0 ..< u1:
+    let bi = u div j.blocksPerBatch
+    let ub = u mod j.blocksPerBatch
+    let np = ub div rowBlocksPerPanel
+    let blk = ub mod rowBlocksPerPanel
+    let rBase = blk * 4
+    let validRows = min(4, j.M - rBase)
+    let aBase = j.aOffs[bi] + rBase * j.aStrideM
+    let bOff = j.bOffs[bi]
+    let dBase = (bi * j.M + rBase) * j.N
+    let nStart = np * 256
+    let nEnd = min(j.N, nStart + 256)
+    var n0 = nStart
+    while n0 < nEnd:
+      if validRows == 4 and n0 + 16 <= nEnd:
+        gemmTileFull(j, aBase, bOff, n0, dBase)
+      else:
+        gemmTileEdge(j, aBase, bOff, n0, dBase, validRows, min(16, nEnd - n0))
+      n0 += 16
+
+proc pureGemmChunk(arg: pointer, chunk, nChunks: int) {.nimcall, gcsafe.} =
+  let j = cast[ptr PureGemmJob](arg)
+  let u0 = (chunk * j.totalUnits) div nChunks
+  let u1 = ((chunk + 1) * j.totalUnits) div nChunks
+  pureGemmBlockRange(j, u0, u1)
+
+proc runPureGemmF32(j: var PureGemmJob, totalWork: int64) =
+  if j.totalUnits > 1 and threadCount() > 1 and totalWork >= 131_072:
+    parallelFor(min(j.totalUnits, threadCount() * 4), pureGemmChunk, addr j)
+  else:
+    pureGemmBlockRange(addr j, 0, j.totalUnits)
+
+type PureGemvJob = object
+  ap, bp, dp: ptr UncheckedArray[float32]
+  aOffs, bOffs: ptr UncheckedArray[int]
+  M, N, K, oSize, totalRows, colBlocks, batchCount: int
+
+proc pureGemvN1Rows(j: ptr PureGemvJob, r0, r1: int) {.gcsafe.} =
+  ## Output is a vector of length M per batch item (N == 1): dot(A[m], x).
+  for r in r0 ..< r1:
+    let bi = r div j.M
+    let m = r mod j.M
+    let aRow = j.aOffs[bi] + m * j.K
+    let xBase = j.bOffs[bi]
+    let K = j.K
+    let ap = j.ap
+    let xp = j.bp
+    var s0 = 0.0'f32; var s1 = 0.0'f32; var s2 = 0.0'f32; var s3 = 0.0'f32
+    var k = 0
+    while k + 4 <= K:
+      s0 = s0 + ap[aRow + k] * xp[xBase + k]
+      s1 = s1 + ap[aRow + k + 1] * xp[xBase + k + 1]
+      s2 = s2 + ap[aRow + k + 2] * xp[xBase + k + 2]
+      s3 = s3 + ap[aRow + k + 3] * xp[xBase + k + 3]
+      k += 4
+    while k < K:
+      s0 = s0 + ap[aRow + k] * xp[xBase + k]
+      inc k
+    j.dp[bi * j.oSize + m] = (s0 + s1) + (s2 + s3)
+
+proc pureGemvN1Chunk(arg: pointer, chunk, nChunks: int) {.nimcall, gcsafe.} =
+  let j = cast[ptr PureGemvJob](arg)
+  pureGemvN1Rows(j, (chunk * j.totalRows) div nChunks,
+                 ((chunk + 1) * j.totalRows) div nChunks)
+
+proc pureGemvM1Block(j: ptr PureGemvJob, bi, c0, c1: int) {.gcsafe.} =
+  ## y[c0..<c1] = sum_k x[k] * B[k, c0..<c1] with stack accumulators.
+  var acc {.noinit.}: array[64, float32]
+  let len = min(64, c1 - c0)
+  for c in 0 ..< len: acc[c] = 0.0'f32
+  let xBase = j.aOffs[bi]
+  let bBase = j.bOffs[bi]
+  let N = j.N
+  let ap = j.ap
+  let bp = j.bp
+  for k in 0 ..< j.K:
+    let av = ap[xBase + k]
+    let bRow = bBase + k * N + c0
+    for c in 0 ..< len:
+      acc[c] = acc[c] + av * bp[bRow + c]
+  let dRow = bi * j.oSize + c0
+  for c in 0 ..< len: j.dp[dRow + c] = acc[c]
+
+type PureGemvM1Job = object
+  base: PureGemvJob
+  batchCount: int
+
+proc pureGemvM1Chunk(arg: pointer, chunk, nChunks: int) {.nimcall, gcsafe.} =
+  let j = cast[ptr PureGemvM1Job](arg)
+  let totalUnits = j.batchCount * j.base.colBlocks
+  let u0 = (chunk * totalUnits) div nChunks
+  let u1 = ((chunk + 1) * totalUnits) div nChunks
+  for u in u0 ..< u1:
+    let bi = u div j.base.colBlocks
+    let cb = u mod j.base.colBlocks
+    pureGemvM1Block(addr j.base, bi, cb * 64, min(j.base.N, (cb + 1) * 64))
+
+proc runPureGemvF32(j: var PureGemvJob, totalWork: int64) =
+  j.totalRows = j.batchCount * j.M
+  if j.N == 1:
+    if j.totalRows > 1 and threadCount() > 1 and totalWork >= 131_072:
+      parallelFor(min(j.totalRows, threadCount() * 4), pureGemvN1Chunk, addr j)
+    else:
+      pureGemvN1Rows(addr j, 0, j.totalRows)
+  else:
+    j.colBlocks = (j.N + 63) div 64
+    let totalUnits = j.batchCount * j.colBlocks
+    if totalUnits > 1 and threadCount() > 1 and totalWork >= 131_072:
+      var m1j = PureGemvM1Job(base: j, batchCount: j.batchCount)
+      parallelFor(min(totalUnits, threadCount() * 4), pureGemvM1Chunk, addr m1j)
+    else:
+      for bi in 0 ..< j.batchCount:
+        for cb in 0 ..< j.colBlocks:
+          pureGemvM1Block(addr j, bi, cb * 64, min(j.N, (cb + 1) * 64))
+
+type GenericBatchJob = object
+  ap, bp, dp: pointer
+  aOffs, bOffs: ptr UncheckedArray[int]
+  M, N, K, oSize, batchCount: int
+
+proc genericBatchChunk[T](arg: pointer, chunk, nChunks: int) {.nimcall, gcsafe.} =
+  let j = cast[ptr GenericBatchJob](arg)
+  let ap = cast[ptr UncheckedArray[T]](j.ap)
+  let bp = cast[ptr UncheckedArray[T]](j.bp)
+  let dp = cast[ptr UncheckedArray[T]](j.dp)
+  var bi = chunk
+  while bi < j.batchCount:
+    matMul2DKernel[T](ap, bp, dp, j.aOffs[bi], j.bOffs[bi], bi * j.oSize,
+                     j.M, j.N, j.K)
+    bi += nChunks
+
 when defined(macosx) and not defined(tractNoAmx):
-  type
-    MatMulBatchJob = object
-      ap, bp, op: ptr UncheckedArray[float32]
-      aOffs, bOffs: ptr UncheckedArray[int]
-      M, N, K, oSize, batchCount: int
+  type AmxBatchJob = object
+    ap, bp, op: ptr UncheckedArray[float32]
+    aOffs, bOffs: ptr UncheckedArray[int]
+    M, N, K, oSize, batchCount: int
 
-  proc matMulBatchChunk(arg: pointer, chunk, nChunks: int) {.nimcall, gcsafe.} =
-    let j = cast[ptr MatMulBatchJob](arg)
+  proc amxBatchGemmChunk(arg: pointer, chunk, nChunks: int) {.nimcall, gcsafe.} =
+    let j = cast[ptr AmxBatchJob](arg)
+    let prevMode = amxSaveBlasThreading()
     amxSetBlasSingleThread()
-    let bi0 = (chunk * j.batchCount) div nChunks
-    let bi1 = ((chunk + 1) * j.batchCount) div nChunks
-    for bi in bi0 ..< bi1:
-      amxSgemmRowMajor(j.M, j.N, j.K,
-                       addr j.ap[j.aOffs[bi]], addr j.bp[j.bOffs[bi]],
-                       addr j.op[bi * j.oSize])
+    defer: amxRestoreBlasThreading(prevMode)
+    var bi = chunk
+    while bi < j.batchCount:
+      amxSgemmRowMajor(j.M, j.N, j.K, addr j.ap[j.aOffs[bi]],
+                       addr j.bp[j.bOffs[bi]], addr j.op[bi * j.oSize])
+      bi += nChunks
 
+  proc amxBatchGemvChunk(arg: pointer, chunk, nChunks: int) {.nimcall, gcsafe.} =
+    let j = cast[ptr AmxBatchJob](arg)
+    let prevMode = amxSaveBlasThreading()
+    amxSetBlasSingleThread()
+    defer: amxRestoreBlasThreading(prevMode)
+    var bi = chunk
+    while bi < j.batchCount:
+      if j.N == 1:
+        amxSgemvRowMajor(j.M, j.K, addr j.ap[j.aOffs[bi]],
+                         addr j.bp[j.bOffs[bi]], addr j.op[bi * j.oSize], false)
+      else:
+        amxSgemvRowMajor(j.K, j.N, addr j.bp[j.bOffs[bi]],
+                         addr j.ap[j.aOffs[bi]], addr j.op[bi * j.oSize], true)
+      bi += nChunks
 
+when defined(posix):
+  type SysBatchJob = object
+    ap, bp, op: ptr UncheckedArray[float32]
+    aOffs, bOffs: ptr UncheckedArray[int]
+    M, N, K, oSize, batchCount: int
+
+  proc sysBatchGemmChunk(arg: pointer, chunk, nChunks: int) {.nimcall, gcsafe.} =
+    let j = cast[ptr SysBatchJob](arg)
+    sysblas.sysBlasWorkerSingleThread()
+    var bi = chunk
+    while bi < j.batchCount:
+      sysblas.sysSgemmRowMajor(j.M, j.N, j.K, addr j.ap[j.aOffs[bi]],
+                               addr j.bp[j.bOffs[bi]], addr j.op[bi * j.oSize])
+      bi += nChunks
+
+  proc sysBatchGemvChunk(arg: pointer, chunk, nChunks: int) {.nimcall, gcsafe.} =
+    let j = cast[ptr SysBatchJob](arg)
+    sysblas.sysBlasWorkerSingleThread()
+    var bi = chunk
+    while bi < j.batchCount:
+      if j.N == 1:
+        sysblas.sysSgemvRowMajor(j.M, j.K, addr j.ap[j.aOffs[bi]],
+                                 addr j.bp[j.bOffs[bi]], addr j.op[bi * j.oSize], false)
+      else:
+        sysblas.sysSgemvRowMajor(j.K, j.N, addr j.bp[j.bOffs[bi]],
+                                 addr j.ap[j.aOffs[bi]], addr j.op[bi * j.oSize], true)
+      bi += nChunks
 
 proc matMulAll[T](a, b, outp: Tensor, M, N, K: int, aWasVec, bWasVec: bool) =
   let aDims = a.shape
@@ -1024,82 +1312,131 @@ proc matMulAll[T](a, b, outp: Tensor, M, N, K: int, aWasVec, bWasVec: bool) =
   let aSize = M * K
   let bSize = K * N
   let oSize = M * N
-  let ap = cast[ptr UncheckedArray[T]](addr a.data[0])
-  let bp = cast[ptr UncheckedArray[T]](addr b.data[0])
-  let op64 = cast[ptr UncheckedArray[T]](addr outp.data[0])
   let rank = outBatch.len
-  when defined(macosx) and not defined(tractNoAmx):
-    when T is float32:
-      block:
-        var aOffs = newSeq[int](batchCount)
-        var bOffs = newSeq[int](batchCount)
-        var aBatchOff = 0
-        var bBatchOff = 0
-        var bIdx = newSeq[int](rank)
-        for bi in 0..<batchCount:
-          aOffs[bi] = aBatchOff * aSize
-          bOffs[bi] = bBatchOff * bSize
-          for ax in countdown(rank - 1, 0):
-            inc bIdx[ax]
-            aBatchOff += aStr[ax]
-            bBatchOff += bStr[ax]
-            if bIdx[ax] < outBatch[ax]: break
-            let over = bIdx[ax]
-            bIdx[ax] = 0
-            aBatchOff -= over * aStr[ax]
-            bBatchOff -= over * bStr[ax]
-        if batchCount > 1 and amxAvailable() and threadCount() > 1 and
-           int64(M) * int64(N) * int64(K) >= 131_072:
-          var job = MatMulBatchJob(ap: ap, bp: bp, op: op64,
-                                   aOffs: cast[ptr UncheckedArray[int]](addr aOffs[0]),
-                                   bOffs: cast[ptr UncheckedArray[int]](addr bOffs[0]),
-                                   M: M, N: N, K: K, oSize: oSize,
-                                   batchCount: batchCount)
-          parallelFor(min(batchCount, threadCount() * 2),
-                      matMulBatchChunk, addr job)
+  let perMatrixMacs = int64(M) * int64(N) * int64(K)
+  let totalMacs = perMatrixMacs * int64(batchCount)
+  let nt = threadCount()
+  let batchChunks = min(batchCount, nt * 4)
+  var aOffs = newSeq[int](batchCount)
+  var bOffs = newSeq[int](batchCount)
+  block fillMatMulOffsets:
+    var aBatchOff = 0
+    var bBatchOff = 0
+    var idx = newSeq[int](rank)
+    for bi in 0 ..< batchCount:
+      aOffs[bi] = aBatchOff * aSize
+      bOffs[bi] = bBatchOff * bSize
+      for ax in countdown(rank - 1, 0):
+        inc idx[ax]
+        aBatchOff += aStr[ax]
+        bBatchOff += bStr[ax]
+        if idx[ax] < outBatch[ax]: break
+        let over = idx[ax]
+        idx[ax] = 0
+        aBatchOff -= over * aStr[ax]
+        bBatchOff -= over * bStr[ax]
+
+  when T is float32:
+    let ap = cast[ptr UncheckedArray[float32]](addr a.data[0])
+    let bp = cast[ptr UncheckedArray[float32]](addr b.data[0])
+    let op32 = cast[ptr UncheckedArray[float32]](addr outp.data[0])
+    when defined(macosx) and not defined(tractNoAmx):
+      block amxPath:
+        if M == 1 or N == 1:
+          if batchCount > 1 and amxAvailable() and nt > 1 and perMatrixMacs >= 65_536:
+            var job = AmxBatchJob(ap: ap, bp: bp, op: op32,
+                                  aOffs: cast[ptr UncheckedArray[int]](addr aOffs[0]),
+                                  bOffs: cast[ptr UncheckedArray[int]](addr bOffs[0]),
+                                  M: M, N: N, K: K, oSize: oSize, batchCount: batchCount)
+            parallelFor(batchChunks, amxBatchGemvChunk, addr job)
+          else:
+            for bi in 0 ..< batchCount:
+              if N == 1:
+                amxSgemvRowMajor(M, K, addr ap[aOffs[bi]], addr bp[bOffs[bi]],
+                                 addr op32[bi * oSize], false)
+              else:
+                amxSgemvRowMajor(K, N, addr bp[bOffs[bi]], addr ap[aOffs[bi]],
+                                 addr op32[bi * oSize], true)
+          break amxPath
+        if batchCount > 1 and amxAvailable() and nt > 1 and perMatrixMacs >= 131_072:
+          var job = AmxBatchJob(ap: ap, bp: bp, op: op32,
+                                aOffs: cast[ptr UncheckedArray[int]](addr aOffs[0]),
+                                bOffs: cast[ptr UncheckedArray[int]](addr bOffs[0]),
+                                M: M, N: N, K: K, oSize: oSize, batchCount: batchCount)
+          parallelFor(batchChunks, amxBatchGemmChunk, addr job)
         else:
-          for bi in 0..<batchCount:
+          for bi in 0 ..< batchCount:
             amxSgemmRowMajor(M, N, K, addr ap[aOffs[bi]], addr bp[bOffs[bi]],
-                             addr op64[bi * oSize])
+                             addr op32[bi * oSize])
         return
-  when defined(posix):
-    when T is float32:
+    when defined(posix):
       if systemBlasAvailable():
-        var aOffs = newSeq[int](batchCount)
-        var bOffs = newSeq[int](batchCount)
-        var aBatchOff = 0
-        var bBatchOff = 0
-        var bIdx = newSeq[int](rank)
-        for bi in 0..<batchCount:
-          aOffs[bi] = aBatchOff * aSize
-          bOffs[bi] = bBatchOff * bSize
-          for ax in countdown(rank - 1, 0):
-            inc bIdx[ax]
-            aBatchOff += aStr[ax]
-            bBatchOff += bStr[ax]
-            if bIdx[ax] < outBatch[ax]: break
-            let over = bIdx[ax]
-            bIdx[ax] = 0
-            aBatchOff -= over * aStr[ax]
-            bBatchOff -= over * bStr[ax]
-        for bi in 0..<batchCount:
-          sysblas.sysSgemmRowMajor(M, N, K, addr ap[aOffs[bi]], addr bp[bOffs[bi]],
-                                   addr op64[bi * oSize])
+        if (M == 1 or N == 1) and systemSgemvAvailable():
+          if batchCount > 1 and nt > 1 and sysblas.sysBlasHasThreadControl() and perMatrixMacs >= 65_536:
+            var job = SysBatchJob(ap: ap, bp: bp, op: op32,
+                                  aOffs: cast[ptr UncheckedArray[int]](addr aOffs[0]),
+                                  bOffs: cast[ptr UncheckedArray[int]](addr bOffs[0]),
+                                  M: M, N: N, K: K, oSize: oSize, batchCount: batchCount)
+            let tok = sysblas.sysBlasBeginParallel()
+            parallelFor(batchChunks, sysBatchGemvChunk, addr job)
+            sysblas.sysBlasEndParallel(tok)
+          else:
+            for bi in 0 ..< batchCount:
+              if N == 1:
+                sysblas.sysSgemvRowMajor(M, K, addr ap[aOffs[bi]], addr bp[bOffs[bi]],
+                                         addr op32[bi * oSize], false)
+              else:
+                sysblas.sysSgemvRowMajor(K, N, addr bp[bOffs[bi]], addr ap[aOffs[bi]],
+                                         addr op32[bi * oSize], true)
+        elif M != 1 and N != 1:
+          if batchCount > 1 and nt > 1 and sysblas.sysBlasHasThreadControl() and perMatrixMacs >= 131_072:
+            var job = SysBatchJob(ap: ap, bp: bp, op: op32,
+                                  aOffs: cast[ptr UncheckedArray[int]](addr aOffs[0]),
+                                  bOffs: cast[ptr UncheckedArray[int]](addr bOffs[0]),
+                                  M: M, N: N, K: K, oSize: oSize, batchCount: batchCount)
+            let tok = sysblas.sysBlasBeginParallel()
+            parallelFor(batchChunks, sysBatchGemmChunk, addr job)
+            sysblas.sysBlasEndParallel(tok)
+          else:
+            for bi in 0 ..< batchCount:
+              sysblas.sysSgemmRowMajor(M, N, K, addr ap[aOffs[bi]], addr bp[bOffs[bi]],
+                                       addr op32[bi * oSize])
+        else:
+          # sgemv unavailable: fall back to sgemm for vector cases.
+          for bi in 0 ..< batchCount:
+            sysblas.sysSgemmRowMajor(M, N, K, addr ap[aOffs[bi]], addr bp[bOffs[bi]],
+                                     addr op32[bi * oSize])
         return
-  var idx = newSeq[int](rank)
-  var aBatchOff = 0
-  var bBatchOff = 0
-  for bi in 0..<batchCount:
-    matMul2DKernel[T](ap, bp, op64, aBatchOff * aSize, bBatchOff * bSize, bi * oSize, M, N, K)
-    for ax in countdown(rank - 1, 0):
-      inc idx[ax]
-      aBatchOff += aStr[ax]
-      bBatchOff += bStr[ax]
-      if idx[ax] < outBatch[ax]: break
-      let over = idx[ax]
-      idx[ax] = 0
-      aBatchOff -= over * aStr[ax]
-      bBatchOff -= over * bStr[ax]
+    # Pure-Nim float32 fallback (no AMX and no BLAS, or BLAS disabled).
+    if M == 1 or N == 1:
+      var gj = PureGemvJob(ap: ap, bp: bp, dp: op32,
+                           aOffs: cast[ptr UncheckedArray[int]](addr aOffs[0]),
+                           bOffs: cast[ptr UncheckedArray[int]](addr bOffs[0]),
+                           M: M, N: N, K: K, oSize: oSize, batchCount: batchCount)
+      runPureGemvF32(gj, totalMacs)
+    else:
+      let unitsPerBatch = ((N + 255) div 256) * ((M + 3) div 4)
+      var pj = PureGemmJob(ap: ap, bp: bp, dp: op32,
+                           aOffs: cast[ptr UncheckedArray[int]](addr aOffs[0]),
+                           bOffs: cast[ptr UncheckedArray[int]](addr bOffs[0]),
+                           M: M, N: N, K: K, aStrideM: K, aStrideK: 1,
+                           blocksPerBatch: unitsPerBatch,
+                           totalUnits: batchCount * unitsPerBatch,
+                           alpha: 1.0'f32, bias: nil, act: 0'u8)
+      runPureGemmF32(pj, totalMacs)
+  else:
+    let apT = cast[ptr UncheckedArray[T]](addr a.data[0])
+    let bpT = cast[ptr UncheckedArray[T]](addr b.data[0])
+    let opT = cast[ptr UncheckedArray[T]](addr outp.data[0])
+    if batchCount > 1 and nt > 1 and totalMacs >= 131_072:
+      var job = GenericBatchJob(ap: apT, bp: bpT, dp: opT,
+                                aOffs: cast[ptr UncheckedArray[int]](addr aOffs[0]),
+                                bOffs: cast[ptr UncheckedArray[int]](addr bOffs[0]),
+                                M: M, N: N, K: K, oSize: oSize, batchCount: batchCount)
+      parallelFor(batchChunks, genericBatchChunk[T], addr job)
+    else:
+      for bi in 0 ..< batchCount:
+        matMul2DKernel[T](apT, bpT, opT, aOffs[bi], bOffs[bi], bi * oSize, M, N, K)
 
 proc evalMatMul*(op: Op, inputs: openArray[Tensor]): Tensor =
   let a0 = inputs[0]
@@ -1188,32 +1525,22 @@ proc gemmEpiChunk(arg: pointer, chunk, nChunks: int) {.nimcall, gcsafe.} =
   let r1 = ((chunk + 1) * j.totalRows) div nChunks
   gemmEpiRows(j, r0, r1)
 
-type GemmBandJob = object
-  ap, bp, dp: ptr UncheckedArray[float32]
-  M, N, K: int
-  alpha: float32
+type TransposeBJob = object
+  src, dst: ptr UncheckedArray[float32]
+  K, N: int  # src is stored [N, K]; dst receives [K, N]
 
-proc gemmBandRows(j: ptr GemmBandJob, r0, r1: int) =
-  let N = j.N
-  let K = j.K
-  let alpha = j.alpha
-  for i in r0 ..< r1:
-    let aRow = i * K
-    let dRow = i * N
-    for n in 0 ..< N:
-      j.dp[dRow + n] = 0.0'f32
-    for k in 0 ..< K:
-      let av = alpha * j.ap[aRow + k]
-      if av == 0.0'f32: continue
-      let bRow = k * N
-      for n in 0 ..< N:
-        j.dp[dRow + n] = j.dp[dRow + n] + av * j.bp[bRow + n]
-
-proc gemmBandChunk(arg: pointer, chunk, nChunks: int) {.nimcall, gcsafe.} =
-  let j = cast[ptr GemmBandJob](arg)
-  let r0 = (chunk * j.M) div nChunks
-  let r1 = ((chunk + 1) * j.M) div nChunks
-  gemmBandRows(j, r0, r1)
+proc transposeBChunk(arg: pointer, chunk, nChunks: int) {.nimcall, gcsafe.} =
+  let j = cast[ptr TransposeBJob](arg)
+  let kBlocks = (j.K + 31) div 32
+  let b0 = (chunk * kBlocks) div nChunks
+  let b1 = ((chunk + 1) * kBlocks) div nChunks
+  for kb in b0 ..< b1:
+    let kEnd = min(j.K, kb * 32 + 32)
+    for nb in 0 ..< (j.N + 31) div 32:
+      let nEnd = min(j.N, nb * 32 + 32)
+      for k in kb * 32 ..< kEnd:
+        for n in nb * 32 ..< nEnd:
+          j.dst[k * j.N + n] = j.src[n * j.K + k]
 
 proc evalGemm*(op: Op, inputs: openArray[Tensor]): Tensor =
   let a0 = inputs[0]
@@ -1269,58 +1596,43 @@ proc evalGemm*(op: Op, inputs: openArray[Tensor]): Tensor =
     let dp = cast[ptr UncheckedArray[float32]](addr outp.data[0])
     let cp = if applyC: cast[ptr UncheckedArray[float32]](addr c.data[0]) else: nil
     let aMatElems = a.shape[aLast2] * a.shape[aLast2 + 1]
-    var computed = false
+    var scaledBias: seq[float32] = @[]
+    var sbPtr: ptr UncheckedArray[float32] = nil
+    if applyC and biasColVec and N > 0:
+      scaledBias = newSeq[float32](N)
+      if c.numel == 1:
+        for j in 0 ..< N: scaledBias[j] = float32(beta) * cp[0]
+      else:
+        for j in 0 ..< N: scaledBias[j] = float32(beta) * cp[j]
+      sbPtr = cast[ptr UncheckedArray[float32]](addr scaledBias[0])
+
+    var computedByBlas = false
     when defined(macosx) and not defined(tractNoAmx):
       for bi in 0 ..< batchCount:
-        let aOff = bi * aMatElems
-        let oOff = bi * M * N
-        amxSgemmRowMajor(M, N, K, addr ap[aOff], bp, addr dp[oOff],
+        amxSgemmRowMajor(M, N, K, addr ap[bi * aMatElems], bp, addr dp[bi * M * N],
                          op.transA, op.transB, float32(alpha), 0.0'f32)
-      computed = true
+      computedByBlas = true
     when defined(posix):
-      if not computed and systemBlasAvailable():
+      if not computedByBlas and systemBlasAvailable():
         for bi in 0 ..< batchCount:
-          let aOff = bi * aMatElems
-          let oOff = bi * M * N
-          sysblas.sysSgemmRowMajor(M, N, K, addr ap[aOff], bp, addr dp[oOff],
-                                   op.transA, op.transB, float32(alpha), 0.0'f32)
-        computed = true
-    if not computed and not op.transA and not op.transB:
-      for bi in 0 ..< batchCount:
-        var bjob = GemmBandJob(ap: cast[ptr UncheckedArray[float32]](addr ap[bi * aMatElems]),
-                               bp: bp,
-                               dp: cast[ptr UncheckedArray[float32]](addr dp[bi * M * N]),
-                               M: M, N: N, K: K, alpha: float32(alpha))
-        if M * N * K >= 262_144 and threadCount() > 1:
-          let nChunks = min(M, threadCount())
-          if nChunks > 1:
-            parallelFor(nChunks, gemmBandChunk, addr bjob)
-          else:
-            gemmBandRows(addr bjob, 0, M)
-        else:
-          gemmBandRows(addr bjob, 0, M)
-      computed = true
-    if computed:
+          sysblas.sysSgemmRowMajor(M, N, K, addr ap[bi * aMatElems], bp,
+                                   addr dp[bi * M * N], op.transA, op.transB,
+                                   float32(alpha), 0.0'f32)
+        computedByBlas = true
+
+    if computedByBlas:
       if biasColVec or not applyC:
-        var scaledBias: seq[float32]
-        var sbPtr: ptr UncheckedArray[float32] = nil
-        if applyC and biasColVec:
-          scaledBias = newSeq[float32](N)
-          if c.numel == 1:
-            for j in 0 ..< N: scaledBias[j] = float32(beta) * cp[0]
-          else:
-            for j in 0 ..< N: scaledBias[j] = float32(beta) * cp[j]
-          sbPtr = cast[ptr UncheckedArray[float32]](addr scaledBias[0])
         var ejob = GemmEpiJob(dp: dp, bias: (if applyC: sbPtr else: nil),
                               totalRows: batchCount * M, N: N, act: op.fusedAct)
-        if batchCount * M * N >= 131_072 and threadCount() > 1:
-          let nChunks = min(batchCount * M, threadCount())
-          if nChunks > 1:
-            parallelFor(nChunks, gemmEpiChunk, addr ejob)
+        if ejob.bias != nil or ejob.act == 3'u8:
+          if batchCount * M * N >= 131_072 and threadCount() > 1:
+            let nChunks = min(batchCount * M, threadCount())
+            if nChunks > 1:
+              parallelFor(nChunks, gemmEpiChunk, addr ejob)
+            else:
+              gemmEpiRows(addr ejob, 0, ejob.totalRows)
           else:
             gemmEpiRows(addr ejob, 0, ejob.totalRows)
-        else:
-          gemmEpiRows(addr ejob, 0, ejob.totalRows)
       else:
         let b32 = float32(beta)
         for bi in 0 ..< batchCount:
@@ -1336,6 +1648,51 @@ proc evalGemm*(op: Op, inputs: openArray[Tensor]): Tensor =
       if outDt != dt:
         return outp.convertTo(outDt)
       return outp
+
+    # Pure-Nim f32 Gemm: parallel 4x16 SIMD tiles with fused bias/GELU epilogue.
+    var packedB: seq[float32] = @[]
+    var bUse = bp
+    if op.transB:
+      packedB = newSeq[float32](K * N)
+      let dstB = cast[ptr UncheckedArray[float32]](addr packedB[0])
+      var tjob = TransposeBJob(src: bp, dst: dstB, K: K, N: N)
+      if K * N >= 131_072 and threadCount() > 1:
+        parallelFor(min((K + 31) div 32, threadCount()), transposeBChunk, addr tjob)
+      else:
+        transposeBChunk(addr tjob, 0, 1)
+      bUse = dstB
+    var aOffs = newSeq[int](batchCount)
+    for bi in 0 ..< batchCount: aOffs[bi] = bi * aMatElems
+    var bOffs = newSeq[int](batchCount)
+    let unitsPerBatch = ((N + 255) div 256) * ((M + 3) div 4)
+    var pj = PureGemmJob(
+      ap: ap, bp: bUse, dp: dp,
+      aOffs: cast[ptr UncheckedArray[int]](addr aOffs[0]),
+      bOffs: cast[ptr UncheckedArray[int]](addr bOffs[0]),
+      M: M, N: N, K: K,
+      aStrideM: (if op.transA: 1 else: K),
+      aStrideK: (if op.transA: M else: 1),
+      blocksPerBatch: unitsPerBatch,
+      totalUnits: batchCount * unitsPerBatch,
+      alpha: float32(alpha),
+      bias: (if applyC and biasColVec: sbPtr else: nil),
+      act: (if applyC and not biasColVec: 0'u8 else: op.fusedAct))
+    runPureGemmF32(pj, int64(M) * int64(N) * int64(K) * int64(batchCount))
+    if applyC and not biasColVec:
+      let b32 = float32(beta)
+      for bi in 0 ..< batchCount:
+        let cBase = cBatchOffs[bi]
+        let oBase = bi * M * N
+        for i in 0 ..< M:
+          let row = oBase + i * N
+          let cRow = cBase + i * cRowStride
+          for j in 0 ..< N:
+            var v = dp[row + j] + b32 * cp[cRow + j * cColStride]
+            if op.fusedAct == 3'u8: v = geluExactF32Val(v)
+            dp[row + j] = v
+    if outDt != dt:
+      return outp.convertTo(outDt)
+    return outp
   withNumericType(dt):
     let ap = cast[ptr UncheckedArray[Elem]](addr a.data[0])
     let bp = cast[ptr UncheckedArray[Elem]](addr b.data[0])
