@@ -176,6 +176,14 @@ cores on Apple Silicon (and all detected processors elsewhere).
 
 ### Performance
 
+`float32` `MatMul`/`Gemm` automatically use system BLAS `cblas_sgemm` on POSIX
+platforms when OpenBLAS/BLAS/Accelerate is available at runtime (resolved via
+`dlopen`, no compile-time external dependency; `OPENBLAS_NUM_THREADS` controls
+BLAS threads), falling back to row-major parallel FMA kernels otherwise.
+`-d:tractNoBlas` disables runtime BLAS; `-d:tractNoAmx` skips the macOS AMX
+specialization to exercise the BLAS / pure-Nim fallback paths.
+
+
 The CPU runtime is tuned for convolution-heavy vision models (build with
 `nimble build -d:release`):
 
