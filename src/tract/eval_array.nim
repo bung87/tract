@@ -1,6 +1,6 @@
 ## CPU kernels for shape/array manipulation, padding, gathering and resize.
 import std/[math, algorithm]
-import errors, dtype, tensor, op, shapes, eval_math
+import errors, dtype, tensor, op, shapes, eval_math, parallel
 
 {.push boundChecks: off, overflowChecks: off, rangeChecks: off.}
 
@@ -130,6 +130,151 @@ proc evalUnsqueeze*(op: Op, inputs: openArray[Tensor]): Tensor =
       inc src
   x.reshape(outShape)
 
+type TransposeBlocksJob = object
+  src, dst: pointer
+  esz, blockElems: int
+  outerCount, outerBlocks: int
+  outOuterShape, inOuterStrides: ptr UncheckedArray[int]
+
+proc transposeBlocksBand(j: ptr TransposeBlocksJob, o0, o1: int) =
+  if o0 >= o1: return
+  var coords: array[32, int]
+  let outerCount = j.outerCount
+  # Decode starting outer coordinates once per chunk (no per-element div/mod).
+  var rem = o0
+  for ax in countdown(outerCount - 1, 0):
+    coords[ax] = rem mod j.outOuterShape[ax]
+    rem = rem div j.outOuterShape[ax]
+  var inBlockOff = 0
+  for ax in 0 ..< outerCount:
+    inBlockOff += coords[ax] * j.inOuterStrides[ax]
+  let blockElems = j.blockElems
+  let blockBytes = blockElems * j.esz
+  if j.esz == 4:
+    let src = cast[ptr UncheckedArray[float32]](j.src)
+    let dst = cast[ptr UncheckedArray[float32]](j.dst)
+    for oi in o0 ..< o1:
+      let outBase = oi * blockElems
+      for e in 0 ..< blockElems:
+        dst[outBase + e] = src[inBlockOff + e]
+      if oi + 1 < o1:
+        for ax in countdown(outerCount - 1, 0):
+          inc coords[ax]
+          inBlockOff += j.inOuterStrides[ax]
+          if coords[ax] < j.outOuterShape[ax]: break
+          let over = coords[ax]
+          coords[ax] = 0
+          inBlockOff -= over * j.inOuterStrides[ax]
+  else:
+    let src = cast[ptr UncheckedArray[byte]](j.src)
+    let dst = cast[ptr UncheckedArray[byte]](j.dst)
+    for oi in o0 ..< o1:
+      let outByteOff = oi * blockBytes
+      let inByteOff = inBlockOff * j.esz
+      copyMem(addr dst[outByteOff], addr src[inByteOff], blockBytes)
+      if oi + 1 < o1:
+        for ax in countdown(outerCount - 1, 0):
+          inc coords[ax]
+          inBlockOff += j.inOuterStrides[ax]
+          if coords[ax] < j.outOuterShape[ax]: break
+          let over = coords[ax]
+          coords[ax] = 0
+          inBlockOff -= over * j.inOuterStrides[ax]
+
+proc transposeBlocksChunk(arg: pointer, chunk, nChunks: int) {.nimcall, gcsafe.} =
+  let j = cast[ptr TransposeBlocksJob](arg)
+  let o0 = (chunk * j.outerBlocks) div nChunks
+  let o1 = ((chunk + 1) * j.outerBlocks) div nChunks
+  transposeBlocksBand(j, o0, o1)
+
+const T2DTile = 32
+
+type Transpose2DJob[T] = object
+  src, dst: ptr UncheckedArray[T]
+  rows, cols, tr0, tr1: int
+
+proc transpose2DChunkBody[T](j: ptr Transpose2DJob[T], trA, trB: int) =
+  let cols = j.cols
+  let rows = j.rows
+  let totalTileCols = (cols + T2DTile - 1) div T2DTile
+  for tr in trA ..< trB:
+    let r0 = tr * T2DTile
+    let r1 = min(rows, r0 + T2DTile)
+    for tc in 0 ..< totalTileCols:
+      let c0 = tc * T2DTile
+      let c1 = min(cols, c0 + T2DTile)
+      for c in c0 ..< c1:
+        let dstBase = c * rows
+        for r in r0 ..< r1:
+          j.dst[dstBase + r] = j.src[r * cols + c]
+
+proc transpose2DChunk[T](arg: pointer, chunk, nChunks: int) {.nimcall, gcsafe.} =
+  let j = cast[ptr Transpose2DJob[T]](arg)
+  let totalTiles = (j.rows + T2DTile - 1) div T2DTile
+  let trA = (chunk * totalTiles) div nChunks
+  let trB = ((chunk + 1) * totalTiles) div nChunks
+  transpose2DChunkBody[T](j, trA, trB)
+
+proc transpose2DF32(src, dst: ptr UncheckedArray[float32], rows, cols: int) =
+  var job = Transpose2DJob[float32](src: src, dst: dst, rows: rows, cols: cols)
+  let totalTiles = (rows + T2DTile - 1) div T2DTile
+  if rows * cols >= 262_144 and totalTiles >= 4 and threadCount() > 1:
+    let nChunks = min(totalTiles, threadCount())
+    if nChunks > 1:
+      parallelFor(nChunks, transpose2DChunk[float32], addr job)
+      return
+  transpose2DChunkBody[float32](addr job, 0, totalTiles)
+
+type TransposeGenericJob = object
+  src, dst: pointer
+  esz, n: int
+  rank: int
+  outShape, inStrPerm: ptr UncheckedArray[int]
+
+proc transposeGenericRange(j: ptr TransposeGenericJob, i0, i1: int) =
+  let rank = j.rank
+  var idx: array[32, int]
+  var inOff = 0
+  if i0 > 0:
+    var rem = i0
+    for ax in countdown(rank - 1, 0):
+      idx[ax] = rem mod j.outShape[ax]
+      rem = rem div j.outShape[ax]
+    for ax in 0 ..< rank:
+      inOff += idx[ax] * j.inStrPerm[ax]
+  else:
+    for ax in 0 ..< rank: idx[ax] = 0
+  if j.esz == 4:
+    let src = cast[ptr UncheckedArray[float32]](j.src)
+    let dst = cast[ptr UncheckedArray[float32]](j.dst)
+    for i in i0 ..< i1:
+      dst[i] = src[inOff]
+      for ax in countdown(rank - 1, 0):
+        inc idx[ax]
+        inOff += j.inStrPerm[ax]
+        if idx[ax] < j.outShape[ax]: break
+        let over = idx[ax]
+        idx[ax] = 0
+        inOff -= over * j.inStrPerm[ax]
+  else:
+    let src = cast[ptr UncheckedArray[byte]](j.src)
+    let dst = cast[ptr UncheckedArray[byte]](j.dst)
+    for i in i0 ..< i1:
+      copyMem(addr dst[i * j.esz], addr src[inOff * j.esz], j.esz)
+      for ax in countdown(rank - 1, 0):
+        inc idx[ax]
+        inOff += j.inStrPerm[ax]
+        if idx[ax] < j.outShape[ax]: break
+        let over = idx[ax]
+        idx[ax] = 0
+        inOff -= over * j.inStrPerm[ax]
+
+proc transposeGenericChunk(arg: pointer, chunk, nChunks: int) {.nimcall, gcsafe.} =
+  let j = cast[ptr TransposeGenericJob](arg)
+  let i0 = (chunk * j.n) div nChunks
+  let i1 = ((chunk + 1) * j.n) div nChunks
+  transposeGenericRange(j, i0, i1)
+
 proc evalTranspose*(op: Op, inputs: openArray[Tensor]): Tensor =
   let x = inputs[0]
   let rank = x.shape.len
@@ -140,21 +285,85 @@ proc evalTranspose*(op: Op, inputs: openArray[Tensor]): Tensor =
     for i in countdown(rank - 1, 0): perm.add i
   check(perm.len == rank, "Transpose: perm length mismatch")
   var outShape = newSeq[int](rank)
-  for i, p in perm: outShape[i] = x.shape[p]
+  var isIdentity = true
+  for i, p in perm:
+    check(p >= 0 and p < rank, "Transpose: axis out of range")
+    outShape[i] = x.shape[p]
+    if p != i: isIdentity = false
+  if isIdentity or rank <= 1:
+    return x
   result = newTensorUninit(x.dtype, outShape)
   let n = x.numel
   if n == 0: return
   let esz = dtypeSize(x.dtype)
   let inStr = stridesFor(x.shape)
+
+  # Longest contiguous suffix shared between input and output layouts.
+  var blockRank = 0
+  while blockRank < rank and perm[rank - 1 - blockRank] == rank - 1 - blockRank:
+    inc blockRank
+  let outerCount = rank - blockRank
+  var blockElems = 1
+  for i in rank - blockRank ..< rank: blockElems *= x.shape[i]
+
+  if blockRank >= 1 and outerCount <= 32:
+    let outerBlocks = max(1, n div blockElems)
+    var outOuterShape = newSeq[int](outerCount)
+    var inOuterStrides = newSeq[int](outerCount)
+    for ax in 0 ..< outerCount:
+      outOuterShape[ax] = outShape[ax]
+      inOuterStrides[ax] = inStr[perm[ax]]
+    var job = TransposeBlocksJob(
+      src: addr x.data[0], dst: addr result.data[0], esz: esz,
+      blockElems: blockElems, outerCount: outerCount, outerBlocks: outerBlocks,
+      outOuterShape: (if outerCount > 0: cast[ptr UncheckedArray[int]](addr outOuterShape[0]) else: nil),
+      inOuterStrides: (if outerCount > 0: cast[ptr UncheckedArray[int]](addr inOuterStrides[0]) else: nil))
+    if outerBlocks >= 16 and n >= 262_144 and threadCount() > 1:
+      let nChunks = min(outerBlocks div 8, threadCount())
+      if nChunks > 1:
+        parallelFor(nChunks, transposeBlocksChunk, addr job)
+        return
+    transposeBlocksBand(addr job, 0, outerBlocks)
+    return
+
+  if rank == 2 and esz == 4:
+    let src = cast[ptr UncheckedArray[float32]](addr x.data[0])
+    let dst = cast[ptr UncheckedArray[float32]](addr result.data[0])
+    transpose2DF32(src, dst, x.shape[0], x.shape[1])
+    return
+
+  if rank <= 32:
+    var outShapeArr = newSeq[int](rank)
+    var inStrPerm = newSeq[int](rank)
+    for ax in 0 ..< rank:
+      outShapeArr[ax] = outShape[ax]
+      inStrPerm[ax] = inStr[perm[ax]]
+    var job = TransposeGenericJob(
+      src: addr x.data[0], dst: addr result.data[0], esz: esz, n: n, rank: rank,
+      outShape: cast[ptr UncheckedArray[int]](addr outShapeArr[0]),
+      inStrPerm: cast[ptr UncheckedArray[int]](addr inStrPerm[0]))
+    if n >= 262_144 and threadCount() > 1:
+      let nChunks = min(threadCount(), max(2, n div 65_536))
+      if nChunks > 1:
+        parallelFor(nChunks, transposeGenericChunk, addr job)
+        return
+    transposeGenericRange(addr job, 0, n)
+    return
+
+  # Very high-rank fallback with dynamic coords (rare).
   let src = cast[ptr UncheckedArray[byte]](addr x.data[0])
   let dst = cast[ptr UncheckedArray[byte]](addr result.data[0])
   var coords = newSeq[int](rank)
-  for i in 0..<n:
-    decodeCoords(i, outShape, coords)
-    var inOff = 0
-    for ax in 0..<rank:
-      inOff += coords[ax] * inStr[perm[ax]]
+  var inOff = 0
+  for i in 0 ..< n:
     copyMem(addr dst[i * esz], addr src[inOff * esz], esz)
+    for ax in countdown(rank - 1, 0):
+      inc coords[ax]
+      inOff += inStr[perm[ax]]
+      if coords[ax] < outShape[ax]: break
+      let over = coords[ax]
+      coords[ax] = 0
+      inOff -= over * inStr[perm[ax]]
 
 # ---------------------------------------------------------------------------
 # Concat / Split

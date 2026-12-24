@@ -155,20 +155,27 @@ proc inferMatMul(op: Op, inputs: openArray[InputInfo]): seq[Fact] =
   @[Fact(dtype: promoteDTypes(a.dtype, b.dtype), dims: dims)]
 
 proc inferGemm(op: Op, inputs: openArray[InputInfo]): seq[Fact] =
+  ## `Gemm` from ONNX always has rank-2 A and B. Optimizer-fused Gemm nodes may
+  ## also carry leading batch dimensions on A (preserving MatMul output rank).
   let a = reqFact(op, inputs, 0)
   let b = reqFact(op, inputs, 1)
-  rankCheck(op, a, 2, "A")
+  check(a.dims.len >= 2, "Gemm: A must have rank >= 2")
   rankCheck(op, b, 2, "B")
-  let kA = if op.transA: a.dims[0] else: a.dims[1]
+  let aLast2 = a.dims.len - 2
+  let kA = if op.transA: a.dims[aLast2] else: a.dims[aLast2 + 1]
   let kB = if op.transB: b.dims[1] else: b.dims[0]
   if kA.isConst and kB.isConst:
     check(kA.value == kB.value, "Gemm: contracting dimensions mismatch: " & $kA & " and " & $kB)
-  let m = if op.transA: a.dims[1] else: a.dims[0]
+  let m = if op.transA: a.dims[aLast2 + 1] else: a.dims[aLast2]
   let n = if op.transB: b.dims[0] else: b.dims[1]
   var dt = promoteDTypes(a.dtype, b.dtype)
   if has(inputs, 2) and inputs[2].present:
     dt = promoteDTypes(dt, inputs[2].fact.dtype)
-  @[Fact(dtype: dt, dims: @[m, n])]
+  var outDims: seq[Dim]
+  for i in 0 ..< aLast2: outDims.add a.dims[i]
+  outDims.add m
+  outDims.add n
+  @[Fact(dtype: dt, dims: outDims)]
 
 # ---------------------------------------------------------------------------
 # Convolution / pooling
@@ -274,6 +281,11 @@ proc inferBatchNorm(op: Op, inputs: openArray[InputInfo]): seq[Fact] =
 
 proc inferLayerNorm(op: Op, inputs: openArray[InputInfo]): seq[Fact] =
   let x = reqFact(op, inputs, 0)
+  if op.fusedAdd:
+    check(has(inputs, 3) and inputs[3].present,
+          "LayerNormalization: fusedAdd requires a 4th residual input")
+    let bDims = broadcastDims(x.dims, inputs[3].fact.dims)
+    return @[Fact(dtype: x.dtype, dims: bDims)]
   if op.hasAxis:
     discard normalizeAxis(op.axis, x.dims.len)
   @[x]

@@ -1497,15 +1497,152 @@ proc evalBatchNorm*(op: Op, inputs: openArray[Tensor]): Tensor =
     return outp.convertTo(x0.dtype)
   outp
 
+type LayerNormJob[T] = object
+  xp, xp2, dp, sp, bp: ptr UncheckedArray[T]
+  rowOffA, rowOffB, innerOffA, innerOffB: ptr UncheckedArray[int]
+  outer, D: int
+  eps: float64
+  hasBias, hasSkip, hasBcast: bool
+
+proc layerNormRowsCore[T](j: ptr LayerNormJob[T], r0, r1: int,
+                          HAS_SKIP, HAS_BIAS, HAS_BCAST: static bool) =
+  let D = j.D
+  let eps = j.eps
+  let sp = j.sp
+  let bp = j.bp
+  for o in r0 ..< r1:
+    let base = o * D
+    let xp = j.xp
+    let dp = j.dp
+    let xp2 = j.xp2
+    # Two-pass mean and variance in float64 (4 independent accumulators so
+    # SIMD lanes can be used without reassociating a single serial chain).
+    var m0 = 0.0
+    var m1 = 0.0
+    var m2 = 0.0
+    var m3 = 0.0
+    var i = 0
+    if HAS_BCAST:
+      let aRow = j.rowOffA[o]
+      let bRow = j.rowOffB[o]
+      var k = 0
+      while k + 2 <= D:
+        m0 += (float64(xp[aRow + j.innerOffA[k]]) + float64(xp2[bRow + j.innerOffB[k]]))
+        m1 += (float64(xp[aRow + j.innerOffA[k + 1]]) + float64(xp2[bRow + j.innerOffB[k + 1]]))
+        k += 2
+      while k < D:
+        m0 += (float64(xp[aRow + j.innerOffA[k]]) + float64(xp2[bRow + j.innerOffB[k]]))
+        inc k
+    else:
+      while i + 4 <= D:
+        when HAS_SKIP:
+          m0 += float64(xp[base + i]) + float64(xp2[base + i])
+          m1 += float64(xp[base + i + 1]) + float64(xp2[base + i + 1])
+          m2 += float64(xp[base + i + 2]) + float64(xp2[base + i + 2])
+          m3 += float64(xp[base + i + 3]) + float64(xp2[base + i + 3])
+        else:
+          m0 += float64(xp[base + i])
+          m1 += float64(xp[base + i + 1])
+          m2 += float64(xp[base + i + 2])
+          m3 += float64(xp[base + i + 3])
+        i += 4
+      while i < D:
+        when HAS_SKIP:
+          m0 += float64(xp[base + i]) + float64(xp2[base + i])
+        else:
+          m0 += float64(xp[base + i])
+        inc i
+    let mean = ((m0 + m1) + (m2 + m3)) / float64(D)
+    var v0 = 0.0
+    var v1 = 0.0
+    var v2 = 0.0
+    var v3 = 0.0
+    i = 0
+    if HAS_BCAST:
+      let aRow = j.rowOffA[o]
+      let bRow = j.rowOffB[o]
+      for k in 0 ..< D:
+        let d = (float64(xp[aRow + j.innerOffA[k]]) + float64(xp2[bRow + j.innerOffB[k]])) - mean
+        v0 += d * d
+    else:
+      while i + 4 <= D:
+        when HAS_SKIP:
+          let d0 = (float64(xp[base + i]) + float64(xp2[base + i])) - mean
+          let d1 = (float64(xp[base + i + 1]) + float64(xp2[base + i + 1])) - mean
+          let d2 = (float64(xp[base + i + 2]) + float64(xp2[base + i + 2])) - mean
+          let d3 = (float64(xp[base + i + 3]) + float64(xp2[base + i + 3])) - mean
+        else:
+          let d0 = float64(xp[base + i]) - mean
+          let d1 = float64(xp[base + i + 1]) - mean
+          let d2 = float64(xp[base + i + 2]) - mean
+          let d3 = float64(xp[base + i + 3]) - mean
+        v0 += d0 * d0
+        v1 += d1 * d1
+        v2 += d2 * d2
+        v3 += d3 * d3
+        i += 4
+      while i < D:
+        when HAS_SKIP:
+          let d = (float64(xp[base + i]) + float64(xp2[base + i])) - mean
+        else:
+          let d = float64(xp[base + i]) - mean
+        v0 += d * d
+        inc i
+    let variance = ((v0 + v1) + (v2 + v3)) / float64(D)
+    let inv = 1.0 / sqrt(variance + eps)
+    if HAS_BCAST:
+      let aRow = j.rowOffA[o]
+      let bRow = j.rowOffB[o]
+      for k in 0 ..< D:
+        let val = (float64(xp[aRow + j.innerOffA[k]]) + float64(xp2[bRow + j.innerOffB[k]])) - mean
+        when HAS_BIAS:
+          dp[base + k] = T(val * inv * float64(sp[k]) + float64(bp[k]))
+        else:
+          dp[base + k] = T(val * inv * float64(sp[k]))
+    else:
+      for k in 0 ..< D:
+        when HAS_SKIP:
+          let val = (float64(xp[base + k]) + float64(xp2[base + k])) - mean
+        else:
+          let val = float64(xp[base + k]) - mean
+        when HAS_BIAS:
+          dp[base + k] = T(val * inv * float64(sp[k]) + float64(bp[k]))
+        else:
+          dp[base + k] = T(val * inv * float64(sp[k]))
+
+proc layerNormRows[T](j: ptr LayerNormJob[T], r0, r1: int) =
+  if j.hasSkip:
+    if j.hasBcast:
+      if j.hasBias: layerNormRowsCore(j, r0, r1, true, true, true)
+      else: layerNormRowsCore(j, r0, r1, true, false, true)
+    else:
+      if j.hasBias: layerNormRowsCore(j, r0, r1, true, true, false)
+      else: layerNormRowsCore(j, r0, r1, true, false, false)
+  else:
+    if j.hasBias: layerNormRowsCore(j, r0, r1, false, true, false)
+    else: layerNormRowsCore(j, r0, r1, false, false, false)
+
+proc layerNormChunk[T](arg: pointer, chunk, nChunks: int) {.nimcall, gcsafe.} =
+  let j = cast[ptr LayerNormJob[T]](arg)
+  let r0 = (chunk * j.outer) div nChunks
+  let r1 = ((chunk + 1) * j.outer) div nChunks
+  layerNormRows[T](j, r0, r1)
+
 proc evalLayerNorm*(op: Op, inputs: openArray[Tensor]): Tensor =
   let x0 = inputs[0]
-  let axis = normalizeAxis(if op.hasAxis: op.axis else: -1, x0.shape.len)
+  let hasSkip = op.fusedAdd
+  check(not hasSkip or (inputs.len >= 4 and not inputs[3].isNil),
+        "LayerNormalization: fusedAdd requires a 4th residual input")
   var dt = x0.dtype
   var x = x0
   if dt in {dtF16, dtBF16}:
     x = x.convertTo(dtF32)
     dt = dtF32
-  let shape = x.shape
+  var skip: Tensor = nil
+  if hasSkip:
+    skip = if inputs[3].dtype == dt: inputs[3] else: inputs[3].convertTo(dt)
+  let shape = if hasSkip: broadcastShapes(x.shape, skip.shape) else: x.shape
+  let axis = normalizeAxis(if op.hasAxis: op.axis else: -1, shape.len)
   let outer = prodInts(shape[0 ..< axis])
   let normDims = shape[axis ..< shape.len]
   let D = prodInts(normDims)
@@ -1517,35 +1654,79 @@ proc evalLayerNorm*(op: Op, inputs: openArray[Tensor]): Tensor =
   let sStr = broadcastStrides(scale.shape, normDims)
   var bStr: seq[int]
   if hasBias: bStr = broadcastStrides(bias.shape, normDims)
-  var outp = newTensorUninit(dt, x.shape)
+  var outp = newTensorUninit(dt, shape)
+  if D == 0 or outer == 0:
+    if x0.dtype != dt: return outp.convertTo(x0.dtype)
+    return outp
+  let bcast = hasSkip and x.shape != skip.shape
   withNumericType(dt):
     let xp = cast[ptr UncheckedArray[Elem]](addr x.data[0])
+    let xp2 = if hasSkip: cast[ptr UncheckedArray[Elem]](addr skip.data[0]) else: nil
     let op64 = cast[ptr UncheckedArray[Elem]](addr outp.data[0])
-    let sp = cast[ptr UncheckedArray[Elem]](addr scale.data[0])
-    let bp = if hasBias: cast[ptr UncheckedArray[Elem]](addr bias.data[0]) else: nil
+    let spOrig = cast[ptr UncheckedArray[Elem]](addr scale.data[0])
+    let bpOrig = if hasBias: cast[ptr UncheckedArray[Elem]](addr bias.data[0]) else: nil
+    # Expand gamma/beta once per call to contiguous D-element vectors so the
+    # hot row loop never decodes normalized coordinates.
+    var scaleBuf = newSeq[Elem](D)
+    var biasBuf = newSeq[Elem](D)
     var idx = newSeq[int](normDims.len)
-    for o in 0..<outer:
-      let base = o * D
-      var mean = 0.0
-      for i in 0..<D: mean += float64(xp[base + i])
-      mean /= float64(D)
-      var variance = 0.0
-      for i in 0..<D:
-        let d = float64(xp[base + i]) - mean
-        variance += d * d
-      variance /= float64(D)
-      let inv = 1.0 / sqrt(variance + eps)
-      # iterate normalised coordinates to compute param offsets
-      for f in 0..<D:
-        decodeIndex(f, normDims, idx)
-        var sOff = 0
-        for d in 0..<idx.len: sOff += idx[d] * sStr[d]
-        var y = (float64(xp[base + f]) - mean) * inv * float64(sp[sOff])
-        if hasBias:
-          var bOff = 0
-          for d in 0..<idx.len: bOff += idx[d] * bStr[d]
-          y += float64(bp[bOff])
-        op64[base + f] = Elem(y)
+    for f in 0 ..< D:
+      decodeIndex(f, normDims, idx)
+      var sOff = 0
+      for d in 0 ..< idx.len: sOff += idx[d] * sStr[d]
+      scaleBuf[f] = spOrig[sOff]
+      if hasBias:
+        var bOff = 0
+        for d in 0 ..< idx.len: bOff += idx[d] * bStr[d]
+        biasBuf[f] = bpOrig[bOff]
+    var job = LayerNormJob[Elem](
+      xp: xp, xp2: xp2, dp: op64,
+      sp: cast[ptr UncheckedArray[Elem]](addr scaleBuf[0]),
+      bp: (if hasBias: cast[ptr UncheckedArray[Elem]](addr biasBuf[0]) else: nil),
+      outer: outer, D: D, eps: eps, hasBias: hasBias, hasSkip: hasSkip, hasBcast: bcast)
+    var aRowOff, bRowOff, aInOff, bInOff: seq[int]
+    if bcast:
+      # Rare broadcast residual path: precompute outer row offsets and inner
+      # element offsets for each operand once per call.
+      let outerDims = shape[0 ..< axis]
+      let sA = broadcastStrides(x.shape, shape)
+      let sB = broadcastStrides(skip.shape, shape)
+      aRowOff = newSeq[int](outer)
+      bRowOff = newSeq[int](outer)
+      aInOff = newSeq[int](D)
+      bInOff = newSeq[int](D)
+      var oIdx = newSeq[int](outerDims.len)
+      for o in 0 ..< outer:
+        decodeIndex(o, outerDims, oIdx)
+        var ao = 0
+        var bo = 0
+        for d in 0 ..< oIdx.len:
+          ao += oIdx[d] * sA[d]
+          bo += oIdx[d] * sB[d]
+        aRowOff[o] = ao
+        bRowOff[o] = bo
+      var iIdx = newSeq[int](normDims.len)
+      for k in 0 ..< D:
+        decodeIndex(k, normDims, iIdx)
+        var ao = 0
+        var bo = 0
+        for d in 0 ..< iIdx.len:
+          ao += iIdx[d] * sA[axis + d]
+          bo += iIdx[d] * sB[axis + d]
+        aInOff[k] = ao
+        bInOff[k] = bo
+      job.rowOffA = cast[ptr UncheckedArray[int]](addr aRowOff[0])
+      job.rowOffB = cast[ptr UncheckedArray[int]](addr bRowOff[0])
+      job.innerOffA = cast[ptr UncheckedArray[int]](addr aInOff[0])
+      job.innerOffB = cast[ptr UncheckedArray[int]](addr bInOff[0])
+    if outer >= 8 and outer * D >= 131_072 and threadCount() > 1:
+      let nChunks = min(outer, threadCount() * 2)
+      if nChunks > 1:
+        parallelFor(nChunks, layerNormChunk[Elem], addr job)
+      else:
+        layerNormRows[Elem](addr job, 0, outer)
+    else:
+      layerNormRows[Elem](addr job, 0, outer)
   if x0.dtype != dt:
     return outp.convertTo(x0.dtype)
   outp

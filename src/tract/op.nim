@@ -76,12 +76,14 @@ type
     allowzero*: bool
     hasShapeStart*, hasShapeEnd*: bool
     shapeStart*, shapeEnd*: int
-    ## Activation fused into a Conv epilogue by the optimizer:
-    ## 0 = none, 1 = Relu, 2 = Clip to [fusedActMin, fusedActMax].
+    ## Activation fused into a Conv or Gemm epilogue by the optimizer:
+    ## 0 = none, 1 = Relu (Conv), 2 = Clip to [fusedActMin, fusedActMax] (Conv),
+    ## 3 = exact (erf) GELU (Gemm).
     fusedAct*: uint8
     fusedActMin*, fusedActMax*: float32
-    ## When true, the Conv also adds an extra input tensor (residual skip)
-    ## appended after the bias input, before applying `fusedAct`.
+    ## When true, a Conv adds an extra residual-skip input after its bias
+    ## input, and a LayerNormalization normalizes `x + inputs[3]` (4th input
+    ## appended after scale/bias), before any normalization/activation.
     fusedAdd*: bool
     seed*: int64
 

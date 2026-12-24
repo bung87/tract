@@ -2,9 +2,14 @@
 ##  * constant folding (including constant shape arithmetic)
 ##  * identity / inference-mode dropout elimination
 ##  * BatchNormalization folding into the preceding Conv
+##  * Conv activation / residual epilogue fusion
+##  * MatMul + bias Add fusion into Gemm
+##  * exact GELU (erf) subgraph recognition
+##  * Gemm + exact GELU epilogue fusion (BiasGelu when bias present)
+##  * residual Add + LayerNormalization fusion (SkipLayerNorm)
 ##  * dead code elimination (only nodes reachable from the outputs survive)
 import std/[tables, math]
-import errors, dtype, tensor, fact, op, eval, model
+import errors, dtype, dim, tensor, fact, op, eval, model
 
 # ---------------------------------------------------------------------------
 # Constant folding + identity elimination
@@ -360,6 +365,253 @@ proc fuseActivations(m: Model): bool =
       c.inputs = @[Edge(node: i, slot: 0)]
       result = true
 
+# ---------------------------------------------------------------------------
+# MatMul + Add(bias) -> Gemm and exact GELU subgraph fusion
+# ---------------------------------------------------------------------------
+
+proc sameEdge(a, b: Edge): bool =
+  a.node == b.node and a.slot == b.slot
+
+proc scalarConstVal(m: Model, e: Edge, v: var float64): bool =
+  if e.node < 0 or e.node >= m.nodes.len: return false
+  let n = m.nodes[e.node]
+  if n.op.kind != okConst or n.op.value.isNil: return false
+  if n.op.value.numel != 1: return false
+  if n.op.value.dtype notin {dtF32, dtF64}: return false
+  v = n.op.value.toFloats()[0]
+  true
+
+proc constNear(m: Model, e: Edge, target: float64, tol: float64): bool =
+  var v = 0.0
+  if not scalarConstVal(m, e, v): return false
+  abs(v - target) <= tol
+
+proc broadcastFitsDims(biasShape: seq[int], outDims: seq[Dim]): bool =
+  ## True when a concrete bias shape broadcasts into symbolic `outDims`
+  ## without expanding any axis (`bias` value 1 is allowed on any axis).
+  if biasShape.len > outDims.len: return false
+  let off = outDims.len - biasShape.len
+  for i in 0 ..< biasShape.len:
+    let b = biasShape[i]
+    if b == 1: continue
+    let d = outDims[off + i]
+    if not d.isConst or int(d.value) != b: return false
+  true
+
+proc edgeFactOk(m: Model, e: Edge): bool =
+  e.node >= 0 and e.node < m.nodes.len and e.slot >= 0 and
+    e.slot < m.nodes[e.node].facts.len
+
+proc fuseMatMulBias(m: Model): bool =
+  ## Rewrites `Add(MatMul(A, B), bias)` into an in-place `Gemm` node so all
+  ## downstream consumers keep their edge and DCE drops the old MatMul when
+  ## it has no other consumers. `B` must be rank 2 and bias must broadcast
+  ## to the MatMul output shape without changing it.
+  for i in 0 ..< m.nodes.len:
+    let n = m.nodes[i]
+    if n.op.kind != okAdd or n.nOutputs != 1 or n.inputs.len != 2: continue
+    var mmEdge = n.inputs[0]
+    var biasEdge = n.inputs[1]
+    if not edgeFactOk(m, mmEdge) or m.nodes[mmEdge.node].op.kind != okMatMul:
+      mmEdge = n.inputs[1]
+      biasEdge = n.inputs[0]
+    if mmEdge.slot != 0 or not edgeFactOk(m, mmEdge): continue
+    if mmEdge.node >= i or not edgeFactOk(m, biasEdge): continue
+    let p = m.nodes[mmEdge.node]
+    if p.nOutputs != 1 or p.inputs.len != 2 or p.facts.len < 1: continue
+    if n.facts.len < 1: continue
+    if not edgeFactOk(m, p.inputs[0]) or not edgeFactOk(m, p.inputs[1]): continue
+    let fA = m.nodes[p.inputs[0].node].facts[p.inputs[0].slot]
+    let fB = m.nodes[p.inputs[1].node].facts[p.inputs[1].slot]
+    let fBias = m.nodes[biasEdge.node].facts[biasEdge.slot]
+    let fOut = n.facts[0]
+    let fMmOut = p.facts[0]
+    if not (fB.isFullyConcrete and fBias.isFullyConcrete): continue
+    if fA.dtype notin {dtF32, dtF64}: continue
+    if fB.dtype != fA.dtype or fBias.dtype != fA.dtype: continue
+    let bShape = fB.concreteShape
+    if bShape.len != 2 or fA.dims.len < 2 or fOut.dims.len < 2: continue
+    if fMmOut.dims != fOut.dims: continue
+    if not fOut.dims[^1].isConst or int(fOut.dims[^1].value) != bShape[1]: continue
+    if not broadcastFitsDims(fBias.concreteShape, fOut.dims): continue
+    let gOp = newOp(okGemm, n.name)
+    gOp.alpha = 1.0'f32
+    gOp.beta = 1.0'f32
+    n.op = gOp
+    n.inputs = @[p.inputs[0], p.inputs[1], biasEdge]
+    n.facts = @[]
+    result = true
+
+proc geluAdd1BaseEdge(m: Model, add1Edge: Edge, baseEdge: var Edge): bool =
+  ## Matches `Add(Erf(Div(x, sqrt(2))), 1)` (also `Mul(x, inv_sqrt2)` before
+  ## Erf) and returns the shared `x` edge on success.
+  if add1Edge.node < 0 or add1Edge.node >= m.nodes.len or add1Edge.slot != 0:
+    return false
+  let add1 = m.nodes[add1Edge.node]
+  if add1.op.kind != okAdd or add1.nOutputs != 1 or add1.inputs.len != 2:
+    return false
+  var erfEdge = absentEdge()
+  for k in 0 ..< 2:
+    if constNear(m, add1.inputs[1 - k], 1.0, 1e-6):
+      erfEdge = add1.inputs[k]
+  if erfEdge.node < 0 or erfEdge.node >= m.nodes.len or erfEdge.slot != 0:
+    return false
+  let erfN = m.nodes[erfEdge.node]
+  if erfN.op.kind != okErf or erfN.nOutputs != 1 or erfN.inputs.len != 1:
+    return false
+  let divEdge = erfN.inputs[0]
+  if divEdge.node < 0 or divEdge.node >= m.nodes.len or divEdge.slot != 0:
+    return false
+  let divN = m.nodes[divEdge.node]
+  if divN.nOutputs != 1 or divN.inputs.len != 2: return false
+  if divN.op.kind == okDiv:
+    if not constNear(m, divN.inputs[1], 1.4142135381698608, 1e-5): return false
+    if divN.inputs[0].node < 0: return false
+    if m.nodes[divN.inputs[0].node].op.kind == okConst: return false
+    baseEdge = divN.inputs[0]
+    return true
+  if divN.op.kind == okMul:
+    for k in 0 ..< 2:
+      if constNear(m, divN.inputs[1 - k], 0.7071067811865476, 1e-5):
+        let cand = divN.inputs[k]
+        if cand.node >= 0 and cand.node < m.nodes.len and
+           m.nodes[cand.node].op.kind != okConst:
+          baseEdge = cand
+          return true
+  false
+
+proc fuseExactGelu(m: Model): bool =
+  ## Rewrites the exact GELU subgraph `0.5 * x * (1 + erf(x / sqrt(2)))` into
+  ## the existing `okGelu` node on the final Mul node (`mode` stays exact).
+  ## Unreferenced intermediate nodes are removed later by `pruneModel` only
+  ## when no other consumer or graph output still references them.
+  for i in 0 ..< m.nodes.len:
+    let m2 = m.nodes[i]
+    if m2.op.kind != okMul or m2.nOutputs != 1 or m2.inputs.len != 2: continue
+    # Variant A: Mul(Mul(x, Add(Erf(Div(x, s2)), 1)), 0.5)
+    for k in 0 ..< 2:
+      if not constNear(m, m2.inputs[k], 0.5, 1e-6): continue
+      let m1Edge = m2.inputs[1 - k]
+      if m1Edge.slot != 0 or m1Edge.node < 0 or m1Edge.node >= m.nodes.len: continue
+      let m1 = m.nodes[m1Edge.node]
+      if m1.op.kind != okMul or m1.nOutputs != 1 or m1.inputs.len != 2: continue
+      for s in 0 ..< 2:
+        let add1Edge = m1.inputs[s]
+        let xCand = m1.inputs[1 - s]
+        var baseEdge = absentEdge()
+        if geluAdd1BaseEdge(m, add1Edge, baseEdge) and
+           baseEdge.node >= 0 and sameEdge(baseEdge, xCand):
+          m2.op = newOp(okGelu, m2.name)
+          m2.inputs = @[baseEdge]
+          m2.facts = @[]
+          return true
+    # Variant B: Mul(Mul(x, 0.5), Add(Erf(Div(x, s2)), 1))
+    for k in 0 ..< 2:
+      let add1Edge = m2.inputs[k]
+      let mHEdge = m2.inputs[1 - k]
+      if mHEdge.slot != 0 or mHEdge.node < 0 or mHEdge.node >= m.nodes.len: continue
+      let mH = m.nodes[mHEdge.node]
+      if mH.op.kind != okMul or mH.nOutputs != 1 or mH.inputs.len != 2: continue
+      var baseEdge = absentEdge()
+      if not geluAdd1BaseEdge(m, add1Edge, baseEdge): continue
+      if baseEdge.node < 0: continue
+      for s in 0 ..< 2:
+        if sameEdge(mH.inputs[s], baseEdge) and
+           constNear(m, mH.inputs[1 - s], 0.5, 1e-6):
+          m2.op = newOp(okGelu, m2.name)
+          m2.inputs = @[baseEdge]
+          m2.facts = @[]
+          return true
+  false
+
+proc liveUseCounts(m: Model): tuple[uses: Table[(int, int), int], consumer: Table[int, int]] =
+  ## Consumer use counts restricted to nodes reachable from model outputs
+  ## (or model inputs), so not-yet-pruned dead nodes do not block fusion.
+  result.uses = initTable[(int, int), int]()
+  result.consumer = initTable[int, int]()
+  var live = newSeq[bool](m.nodes.len)
+  var stack: seq[int]
+  proc mark(e: Edge) =
+    if e.node >= 0 and e.node < m.nodes.len and not live[e.node]:
+      live[e.node] = true
+      stack.add e.node
+  for e in m.outputs: mark(e)
+  for e in m.inputs: mark(e)
+  while stack.len > 0:
+    let id = stack.pop()
+    let n = m.nodes[id]
+    for e in n.inputs:
+      if e.node >= 0: mark(e)
+  # Re-walk over live nodes for deterministic edge counting.
+  for n in m.nodes:
+    if live[n.id]:
+      for k, e in n.inputs:
+        if e.node >= 0:
+          result.uses[(e.node, e.slot)] = result.uses.getOrDefault((e.node, e.slot), 0) + 1
+          if k == 0:
+            if not result.consumer.hasKey(e.node):
+              result.consumer[e.node] = n.id
+            else:
+              result.consumer[e.node] = -1
+  for e in m.outputs:
+    if e.node >= 0:
+      result.uses[(e.node, e.slot)] = result.uses.getOrDefault((e.node, e.slot), 0) + 1
+
+proc fuseGemmGelu(m: Model): bool =
+  ## Absorbs an exact `Gelu` consumer into the preceding `Gemm` epilogue
+  ## (`fusedAct = 3`), including Gemm's bias input (BiasGelu). The consumer
+  ## becomes an Identity removed by the next fold pass.
+  let (uses, consumer) = liveUseCounts(m)
+  for i in 0 ..< m.nodes.len:
+    let n = m.nodes[i]
+    if n.op.kind != okGemm or n.nOutputs != 1 or n.op.fusedAct != 0: continue
+    if uses.getOrDefault((i, 0), 0) != 1 or not consumer.hasKey(i): continue
+    let j = consumer[i]
+    if j < 0 or j >= m.nodes.len: continue
+    let c = m.nodes[j]
+    if c.op.kind != okGelu or c.nOutputs != 1 or c.inputs.len != 1: continue
+    if c.op.mode == "tanh": continue
+    if c.inputs[0].node != i or c.inputs[0].slot != 0: continue
+    if n.facts.len < 1 or n.facts[0].dtype notin {dtF32, dtF64}: continue
+    let gop = cloneOp(n.op)
+    gop.fusedAct = 3'u8
+    n.op = gop
+    c.op = newOp(okIdentity, c.name)
+    c.inputs = @[Edge(node: i, slot: 0)]
+    result = true
+
+proc fuseSkipLayerNorm(m: Model): bool =
+  ## Fuses `LayerNormalization(Add(a, b), scale, bias)` when Add output feeds
+  ## only the normalization shape/element positions (same dims and dtype).
+  ## LayerNorm keeps inputs `[a0, scale, bias, a1]` with `fusedAdd = true` and
+  ## computes `LayerNorm(a0 + a1)` directly; the old Add node is pruned by DCE
+  ## only if nothing else (or no graph output) still references it.
+  for j in 0 ..< m.nodes.len:
+    let n = m.nodes[j]
+    if n.op.kind != okLayerNorm or n.nOutputs != 1 or n.inputs.len != 3: continue
+    if n.op.fusedAdd: continue
+    let xEdge = n.inputs[0]
+    if xEdge.node < 0 or xEdge.node >= j or xEdge.slot != 0: continue
+    let a = m.nodes[xEdge.node]
+    if a.op.kind != okAdd or a.nOutputs != 1 or a.inputs.len != 2: continue
+    let a0 = a.inputs[0]
+    let a1 = a.inputs[1]
+    if not edgeFactOk(m, a0) or not edgeFactOk(m, a1): continue
+    let f0 = m.nodes[a0.node].facts[a0.slot]
+    let f1 = m.nodes[a1.node].facts[a1.slot]
+    if f0.dtype notin {dtF32, dtF64}: continue
+    if f0.dtype != f1.dtype or f1.dtype != n.facts[0].dtype: continue
+    # Original Add already validated broadcast compatibility; fused kernel and
+    # inference broadcast a0/a1 to the Add output shape.
+    let scaleEdge = n.inputs[1]
+    let biasEdge = n.inputs[2]
+    let lop = cloneOp(n.op)
+    lop.fusedAdd = true
+    n.op = lop
+    n.inputs = @[a0, scaleEdge, biasEdge, a1]
+    n.facts = @[]
+    result = true
+
 proc optimizeModel*(m: Model): Model =
   ## Run all optimization passes to a fixed point. The input model is not
   ## modified structurally (nodes/ops are replaced on fresh lists).
@@ -378,6 +630,17 @@ proc optimizeModel*(m: Model): Model =
       inferModelFacts(result)
       continue
     if fuseActivations(result):
+      continue
+    if fuseMatMulBias(result):
+      inferModelFacts(result)
+      continue
+    if fuseExactGelu(result):
+      inferModelFacts(result)
+      continue
+    if fuseGemmGelu(result):
+      continue
+    if fuseSkipLayerNorm(result):
+      inferModelFacts(result)
       continue
     break
   result = pruneModel(result)

@@ -97,7 +97,12 @@ let outputs = state.run(@[inputTensor])   # seq[Tensor]
   with an `InferenceModel` wrapper.
 - `optim.nim` — constant folding, identity / inference-mode Dropout removal,
   BatchNorm folding into the preceding Conv (fresh weight/bias constants, safe
-  when initializers are shared), dead code elimination.
+  when initializers are shared), Conv activation / residual epilogue fusion,
+  `MatMul` + bias `Add` fusion into `Gemm`, exact (erf) GELU subgraph recognition,
+  `Gemm` + exact GELU epilogue fusion (BiasGelu), residual `Add` +
+  `LayerNormalization` fusion (SkipLayerNorm), and dead code elimination
+  (shared intermediate nodes are kept whenever other consumers or graph
+  outputs still reference them).
 - `runtime.nim` — `Runnable`, `State`, `Runtime`.
 - `src/tract.nim` — library entry point (re-exports the modules) and the
   `tract` CLI.
@@ -229,6 +234,41 @@ Measurement notes:
   single-thread result is listed; it reports per-iteration mean time over
   random inputs (dense f32 convolution cost is input-value independent).
 
+### Operator and fusion microbenchmarks
+
+`tools/bench_ops.nim` benchmarks Softmax, Transpose, GELU/Erf, LayerNorm and
+linear-layer `MatMul`/`Gemm` shapes (including ViT attention shapes) plus fused
+graph patterns (`MatMul+Bias`, exact GELU subgraph, `MatMul+Bias+GELU`,
+`Residual Add+LayerNorm`), reporting median/min latency, compute node counts,
+estimated intermediate tensor allocation and error against the unfused graph:
+
+```sh
+mkdir -p /tmp/tract-bench
+nim c -d:release --path:src -o:/tmp/tract-bench/bench_ops tools/bench_ops.nim
+/tmp/tract-bench/bench_ops --save-ref /tmp/tract-bench/ref --out /tmp/tract-bench/run.json
+# After further edits, verify kernels and graphs against the saved golden outputs:
+/tmp/tract-bench/bench_ops --check-ref /tmp/tract-bench/ref --out /tmp/tract-bench/run2.json
+```
+
+Fused `Gemm` uses `Op.fusedAct = 3` (exact GELU epilogue on Gemm's optional bias
+input) and fused `LayerNormalization` uses `Op.fusedAdd` (4th input residual);
+both flags are set by the optimizer and validated by explicit runtime checks.
+
+### Cross-engine ViT inference check (`Falconsai/nsfw_image_detection`)
+
+Measured on Apple M1 (macOS arm64, f32, `-d:release`, ONNX opset 17 exported via
+`torch.onnx.export`, `[1,3,224,224]` input, back-to-back sequential runs):
+
+| Engine / build | min (ms) | median (ms) |
+|---|---:|---:|
+| tract before fusion/kernel work (709 optimized nodes) | 247.5 | 249.6 |
+| tract with fusion + kernel optimizations (540 nodes) | 103.8 | 110.8 |
+| ONNX Runtime (`CPUExecutionProvider`, 4 threads) | 116.3 | 118.0 |
+
+Max logit difference vs ORT across four test inputs is `< 1.5e-6`; MobileNetV2
+median is unchanged (3.51 ms vs 3.52 ms). Non-AMX fallback (`-d:tractNoAmx`) is
+covered by the same test suite.
+
 ## Testing
 
 ```sh
@@ -246,6 +286,13 @@ This runs:
    BatchNormalization is folded away, argmax is `652`, and top-5 indices/values
    and the first five logits match upstream tract/onnxruntime references
    within `1e-3`. It skips with instructions when the model/input are absent.
+4. `tests/tfusion.nim` — graph rewrite correctness tests (positive and negative
+   fusion cases, dtype/shape mismatches, shared consumers, multi-batch and
+   broadcast bias, BiasGelu and SkipLayerNorm fusion).
+5. `tests/tkernels.nim` — numerical tests for Softmax/LogSoftmax (including NaN,
+   Inf, extreme inputs and non-last axes), Transpose, GELU, Erf, LayerNorm and
+   Gemm (alpha/beta/transpose/broadcast bias), fused epilogues and explicit
+   errors on invalid fused flags.
 
 ### Fixtures and test data
 

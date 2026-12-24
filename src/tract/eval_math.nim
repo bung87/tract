@@ -114,6 +114,57 @@ proc roundHalfEven*(x: float64): float64 =
   let fi = int64(f)
   if (fi and 1'i64) == 0: f else: f + 1.0
 
+const
+  ErfChebLen = 21
+  ErfChebDomain = 4.5'f32
+  ErfChebScale = (2.0'f32 / 4.5'f32)
+
+const ErfChebCoeffs: array[ErfChebLen, float32] = [
+  0.7861347198486328'f32, 0.3786073923110962'f32, -0.2588297724723816'f32,
+  0.12884533405303955'f32, -0.03756725415587425'f32, -0.0031053924467414618'f32,
+  0.00995572004467249'f32, -0.005005691200494766'f32, 0.0006640618667006493'f32,
+  0.0006156421732157469'f32, -0.00039760032086633146'f32, 6.437626871047541e-05'f32,
+  3.824239320238121e-05'f32, -2.404298538749572e-05'f32, 2.8778717933164444e-06'f32,
+  2.3703512397332815e-06'f32, -1.120924025599379e-06'f32, 3.3831586421229076e-08'f32,
+  1.2564960627514665e-07'f32, -3.7643172134949054e-08'f32, -4.299071765245799e-09'f32
+]
+
+proc erfF32Fast(x: float32): float32 {.inline.} =
+  ## Chebyshev interpolation of erf on [0, 4.5] (domain-scaled to [-1, 1]) in
+  ## Clenshaw form: max abs error < 3e-7 over R, pure float32 FMAs and blends
+  ## so LLVM vectorizes without fast-math or external SIMD dependencies.
+  if x != x: return x
+  let ax = abs(x)
+  let t = (if ax < ErfChebDomain: ax else: ErfChebDomain) * ErfChebScale - 1.0'f32
+  var b1 = 0.0'f32
+  var b2 = 0.0'f32
+  for k in countdown(ErfChebLen - 1, 1):
+    let b0 = (2.0'f32 * t * b1 - b2) + ErfChebCoeffs[k]
+    b2 = b1
+    b1 = b0
+  let res = (t * b1 - b2) + ErfChebCoeffs[0]
+  let sat = if x > 0.0'f32: 1.0'f32 else: -1.0'f32
+  result = (if ax > ErfChebDomain: sat else: copysign(res, x))
+
+proc expF32Fast(x: float32): float32 {.inline.} =
+  ## Degree-6 polynomial exp on [-87.33654, 88.72283] with range reduction to
+  ## [-ln(2)/2, ln(2)/2] and exponent construction via IEEE bit shift.
+  ## Max relative error ~1.1e-7 on [-87, 0]; pure float32 vectorizable ops.
+  var xc = x
+  if xc < -87.33654'f32: xc = -87.33654'f32
+  if xc > 88.72283'f32: xc = 88.72283'f32
+  let fx = floor(xc * 1.44269504088896341'f32 + 0.5'f32)
+  let r = (xc - fx * 0.693359375'f32) - fx * -2.12194440e-4'f32
+  var y = 0.0013944600941613317'f32
+  y = y * r + 0.008371911942958832'f32
+  y = y * r + 0.04166628047823906'f32
+  y = y * r + 0.16666455566883087'f32
+  y = y * r + 0.5'f32
+  y = y * r + 1.0'f32
+  y = y * r + 1.0'f32
+  let bits = (int32(fx) + 127) shl 23
+  y * cast[float32](bits)
+
 proc unaryFloatRange[T: SomeFloat](kind: OpKind,
                                   ap, dp: ptr UncheckedArray[T],
                                   i0, i1: int,
@@ -154,6 +205,11 @@ proc unaryFloatRange[T: SomeFloat](kind: OpKind,
       dp[i] = v * z
     return
   else: discard
+  when T is float32:
+    if kind == okErf:
+      for i in i0..<i1:
+        dp[i] = erfF32Fast(ap[i])
+      return
   for i in i0..<i1:
     let x = float64(ap[i])
     var z: float64
@@ -229,20 +285,52 @@ proc unaryFloatKernel[T: SomeFloat](kind: OpKind, a, outT: Tensor,
 
 # Gelu has two variants (erf and tanh approximation); handled separately to
 # keep the main loop above branch-light.
+proc geluExactF32Val(x: float32): float32 {.inline.} =
+  0.5'f32 * x * (1.0'f32 + erfF32Fast(x * (1.0'f32 / sqrt(2.0'f32))))
+
+proc geluRange[T: SomeFloat](approximate: bool,
+                             ap, dp: ptr UncheckedArray[T], i0, i1: int) =
+  let k = sqrt(2.0 / PI)
+  if approximate:
+    for i in i0..<i1:
+      let x = float64(ap[i])
+      let z = 0.5 * x * (1.0 + tanh(k * (x + 0.044715 * x * x * x)))
+      dp[i] = T(z)
+  else:
+    when T is float32:
+      for i in i0..<i1:
+        dp[i] = geluExactF32Val(ap[i])
+    else:
+      let invSqrt2 = sqrt(0.5)
+      for i in i0..<i1:
+        let x = ap[i]
+        dp[i] = T(0.5 * float64(x) * (1.0 + erf(float64(x) * invSqrt2)))
+
+type GeluJob[T] = object
+  ap, dp: ptr UncheckedArray[T]
+  n: int
+  approximate: bool
+
+proc geluChunk[T](arg: pointer, chunk, nChunks: int) {.nimcall, gcsafe.} =
+  let j = cast[ptr GeluJob[T]](arg)
+  let i0 = (chunk * j.n) div nChunks
+  let i1 = ((chunk + 1) * j.n) div nChunks
+  geluRange[T](j.approximate, j.ap, j.dp, i0, i1)
+
+# Gelu has two variants (erf and tanh approximation); handled separately to
+# keep the main loop above branch-light.
 proc unaryGeluKernel[T: SomeFloat](approximate: bool, a, outT: Tensor) =
   let n = a.numel
   if n == 0: return
   let ap = cast[ptr UncheckedArray[T]](addr a.data[0])
   let dp = cast[ptr UncheckedArray[T]](addr outT.data[0])
-  let k = sqrt(2.0 / PI)
-  for i in 0..<n:
-    let x = float64(ap[i])
-    var z: float64
-    if approximate:
-      z = 0.5 * x * (1.0 + tanh(k * (x + 0.044715 * x * x * x)))
-    else:
-      z = 0.5 * x * (1.0 + erf(x / sqrt(2.0)))
-    dp[i] = T(z)
+  if n >= 262_144 and threadCount() > 1:
+    var job = GeluJob[T](ap: ap, dp: dp, n: n, approximate: approximate)
+    let nChunks = min(n div 65536 + 1, threadCount() * 4)
+    if nChunks > 1:
+      parallelFor(nChunks, geluChunk[T], addr job)
+      return
+  geluRange[T](approximate, ap, dp, 0, n)
 
 proc unaryIntKernel[T](kind: OpKind, a, outT: Tensor) =
   let n = a.numel
@@ -698,6 +786,126 @@ proc evalWhere*(op: Op, inputs: openArray[Tensor]): Tensor =
 # Softmax / LogSoftmax
 # ---------------------------------------------------------------------------
 
+type SoftmaxJob[T] = object
+  ap, dp: ptr UncheckedArray[T]
+  totalRows, axisDim, rowStride: int
+  isLog: bool
+
+proc softmaxRows[T: SomeFloat](j: ptr SoftmaxJob[T], r0, r1: int) =
+  let axisDim = j.axisDim
+  let rowStride = j.rowStride
+  let isLog = j.isLog
+  for r in r0 ..< r1:
+    let rowBase = r * rowStride
+    var mx = -Inf
+    for k in 0 ..< axisDim:
+      let v = float64(j.ap[rowBase + k])
+      if v > mx or v != v: mx = v
+    when T is float32:
+      if mx > -Inf and mx < Inf:
+        let mx32 = float32(mx)
+        if not isLog:
+          for k in 0 ..< axisDim:
+            j.dp[rowBase + k] = expF32Fast(float32(j.ap[rowBase + k]) - mx32)
+          var s0 = 0.0'f32
+          var s1 = 0.0'f32
+          var s2 = 0.0'f32
+          var s3 = 0.0'f32
+          var k = 0
+          while k + 4 <= axisDim:
+            s0 += j.dp[rowBase + k]
+            s1 += j.dp[rowBase + k + 1]
+            s2 += j.dp[rowBase + k + 2]
+            s3 += j.dp[rowBase + k + 3]
+            k += 4
+          while k < axisDim:
+            s0 += j.dp[rowBase + k]
+            inc k
+          let sum = float64((s0 + s1) + (s2 + s3))
+          let invSum = float32(1.0 / sum)
+          for k in 0 ..< axisDim:
+            j.dp[rowBase + k] = j.dp[rowBase + k] * invSum
+        else:
+          var s0 = 0.0'f32
+          var s1 = 0.0'f32
+          var k = 0
+          while k + 2 <= axisDim:
+            s0 += expF32Fast(float32(j.ap[rowBase + k]) - mx32)
+            s1 += expF32Fast(float32(j.ap[rowBase + k + 1]) - mx32)
+            k += 2
+          while k < axisDim:
+            s0 += expF32Fast(float32(j.ap[rowBase + k]) - mx32)
+            inc k
+          let sum = float64(s0 + s1)
+          let lsum = ln(sum)
+          for k in 0 ..< axisDim:
+            j.dp[rowBase + k] = T(float64(j.ap[rowBase + k]) - mx - lsum)
+        continue
+    # Reference fallback (f64, NaN, or +/-Inf rows): exp computed once per element.
+    var sum = 0.0
+    for k in 0 ..< axisDim:
+      let idx = rowBase + k
+      let e = exp(float64(j.ap[idx]) - mx)
+      j.dp[idx] = T(e)
+      sum += e
+    if isLog:
+      let lsum = ln(sum)
+      for k in 0 ..< axisDim:
+        let idx = rowBase + k
+        j.dp[idx] = T(float64(j.ap[idx]) - mx - lsum)
+    else:
+      let invSum = 1.0 / sum
+      for k in 0 ..< axisDim:
+        let idx = rowBase + k
+        j.dp[idx] = T(float64(j.dp[idx]) * invSum)
+
+proc softmaxChunk[T](arg: pointer, chunk, nChunks: int) {.nimcall, gcsafe.} =
+  let j = cast[ptr SoftmaxJob[T]](arg)
+  let r0 = (chunk * j.totalRows) div nChunks
+  let r1 = ((chunk + 1) * j.totalRows) div nChunks
+  softmaxRows[T](j, r0, r1)
+
+type StridedSoftmaxJob[T] = object
+  ap, dp: ptr UncheckedArray[T]
+  outer, axisDim, inner: int
+  isLog: bool
+
+proc softmaxStridedBand[T: SomeFloat](j: ptr StridedSoftmaxJob[T], o0, o1: int) =
+  let inner = j.inner
+  let axisDim = j.axisDim
+  for o in o0 ..< o1:
+    let oBase = o * axisDim * inner
+    for jj in 0 ..< inner:
+      let rowBase = oBase + jj
+      var mx = -Inf
+      for k in 0 ..< axisDim:
+        let v = float64(j.ap[rowBase + k * inner])
+        if v > mx or v != v: mx = v
+      if j.isLog:
+        var sum = 0.0
+        for k in 0 ..< axisDim: sum += exp(float64(j.ap[rowBase + k * inner]) - mx)
+        let lsum = ln(sum)
+        for k in 0 ..< axisDim:
+          let idx = rowBase + k * inner
+          j.dp[idx] = T(float64(j.ap[idx]) - mx - lsum)
+      else:
+        var sum = 0.0
+        for k in 0 ..< axisDim:
+          let idx = rowBase + k * inner
+          let e = exp(float64(j.ap[idx]) - mx)
+          j.dp[idx] = T(e)
+          sum += e
+        let invSum = 1.0 / sum
+        for k in 0 ..< axisDim:
+          let idx = rowBase + k * inner
+          j.dp[idx] = T(float64(j.dp[idx]) * invSum)
+
+proc softmaxStridedChunk[T](arg: pointer, chunk, nChunks: int) {.nimcall, gcsafe.} =
+  let j = cast[ptr StridedSoftmaxJob[T]](arg)
+  let o0 = (chunk * j.outer) div nChunks
+  let o1 = ((chunk + 1) * j.outer) div nChunks
+  softmaxStridedBand[T](j, o0, o1)
+
 proc softmaxKernel[T: SomeFloat](op: Op, a, outT: Tensor) =
   let n = a.numel
   if n == 0: return
@@ -717,26 +925,33 @@ proc softmaxKernel[T: SomeFloat](op: Op, a, outT: Tensor) =
     outer = prodInts(shape[0 ..< axis])
     axisDim = shape[axis]
     inner = prodInts(shape[axis + 1 ..< rank])
+  if axisDim == 0: return
   let ap = cast[ptr UncheckedArray[T]](addr a.data[0])
   let dp = cast[ptr UncheckedArray[T]](addr outT.data[0])
   let isLog = op.kind == okLogSoftmax
-  for o in 0..<outer:
-    for j in 0..<inner:
-      let base = o * axisDim * inner + j
-      var mx = -Inf
-      for k in 0..<axisDim:
-        let v = float64(ap[base + k * inner])
-        if v > mx or v != v: mx = v
-      var sum = 0.0
-      for k in 0..<axisDim:
-        sum += exp(float64(ap[base + k * inner]) - mx)
-      if isLog:
-        let lsum = ln(sum)
-        for k in 0..<axisDim:
-          dp[base + k * inner] = T(float64(ap[base + k * inner]) - mx - lsum)
-      else:
-        for k in 0..<axisDim:
-          dp[base + k * inner] = T(exp(float64(ap[base + k * inner]) - mx) / sum)
+  if inner != 1:
+    # Non-last-axis softmax: parallelize over independent outer slabs.
+    var job = StridedSoftmaxJob[T](ap: ap, dp: dp, outer: outer, axisDim: axisDim,
+                                   inner: inner, isLog: isLog)
+    let totalElems = outer * inner * axisDim
+    if outer >= 4 and totalElems >= 262_144 and threadCount() > 1:
+      let nChunks = min(outer, threadCount())
+      if nChunks > 1:
+        parallelFor(nChunks, softmaxStridedChunk[T], addr job)
+        return
+    softmaxStridedBand[T](addr job, 0, outer)
+    return
+  let totalRows = outer
+  var job = SoftmaxJob[T](ap: ap, dp: dp, totalRows: totalRows, axisDim: axisDim,
+                          rowStride: axisDim, isLog: isLog)
+  let totalElems = totalRows * axisDim
+  if totalElems >= 131_072 and threadCount() > 1 and totalRows >= 8:
+    var nChunks = min(totalRows, threadCount() * 2)
+    nChunks = min(nChunks, max(2, totalElems div 131_072))
+    if nChunks > 1:
+      parallelFor(nChunks, softmaxChunk[T], addr job)
+      return
+  softmaxRows[T](addr job, 0, totalRows)
 
 proc evalSoftmax*(op: Op, inputs: openArray[Tensor]): Tensor =
   let a = inputs[0]
@@ -896,6 +1111,57 @@ proc evalMatMul*(op: Op, inputs: openArray[Tensor]): Tensor =
     outp = outp.convertTo(outDt)
   outp
 
+proc batchAxisOffsets(strides, batchShape: openArray[int]): seq[int] =
+  ## Element offsets for each flat batch index of `batchShape` given per-axis
+  ## batch strides (handles broadcast batch axes with stride 0).
+  let rank = batchShape.len
+  let batchCount = max(1, prodInts(batchShape))
+  result = newSeq[int](batchCount)
+  if batchCount <= 1 or rank == 0: return
+  var idx = newSeq[int](rank)
+  var off = 0
+  for bi in 0 ..< batchCount - 1:
+    result[bi] = off
+    for ax in countdown(rank - 1, 0):
+      inc idx[ax]
+      off += strides[ax]
+      if idx[ax] < batchShape[ax]: break
+      let over = idx[ax]
+      idx[ax] = 0
+      off -= over * strides[ax]
+  result[batchCount - 1] = off
+
+type GemmEpiJob = object
+  dp, bias: ptr UncheckedArray[float32]
+  totalRows, N: int
+  act: uint8
+
+proc gemmEpiRows(j: ptr GemmEpiJob, r0, r1: int) =
+  let N = j.N
+  let dp = j.dp
+  let sb = j.bias
+  if j.act == 3'u8:
+    for r in r0 ..< r1:
+      let base = r * N
+      if sb != nil:
+        for j in 0 ..< N:
+          dp[base + j] = geluExactF32Val(dp[base + j] + sb[j])
+      else:
+        for j in 0 ..< N:
+          dp[base + j] = geluExactF32Val(dp[base + j])
+  else:
+    if sb != nil:
+      for r in r0 ..< r1:
+        let base = r * N
+        for j in 0 ..< N:
+          dp[base + j] = dp[base + j] + sb[j]
+
+proc gemmEpiChunk(arg: pointer, chunk, nChunks: int) {.nimcall, gcsafe.} =
+  let j = cast[ptr GemmEpiJob](arg)
+  let r0 = (chunk * j.totalRows) div nChunks
+  let r1 = ((chunk + 1) * j.totalRows) div nChunks
+  gemmEpiRows(j, r0, r1)
+
 proc evalGemm*(op: Op, inputs: openArray[Tensor]): Tensor =
   let a0 = inputs[0]
   let b0 = inputs[1]
@@ -912,34 +1178,83 @@ proc evalGemm*(op: Op, inputs: openArray[Tensor]): Tensor =
     b = b.convertTo(dtF32)
     if hasC: c = c.convertTo(dtF32)
     dt = dtF32
-  let M = if op.transA: a.shape[1] else: a.shape[0]
-  let K = if op.transA: a.shape[0] else: a.shape[1]
+  check(a.shape.len >= 2 and b.shape.len == 2, "Gemm: A must have rank >= 2 and B rank 2")
+  let aLast2 = a.shape.len - 2
+  var aBatchDims: seq[int]
+  for i in 0 ..< aLast2: aBatchDims.add a.shape[i]
+  let batchCount = max(1, prodInts(aBatchDims))
+  let M = if op.transA: a.shape[aLast2 + 1] else: a.shape[aLast2]
+  let K = if op.transA: a.shape[aLast2] else: a.shape[aLast2 + 1]
   let Kb = if op.transB: b.shape[1] else: b.shape[0]
   let N = if op.transB: b.shape[0] else: b.shape[1]
   check(K == Kb, "Gemm: contracting dimensions mismatch: " & $K & " vs " & $Kb)
-  var outp = newTensorUninit(dt, [M, N])
+  var outDims = aBatchDims
+  outDims.add M
+  outDims.add N
+  var outp = newTensorUninit(dt, outDims)
   var cStr: seq[int]
-  if hasC: cStr = broadcastStrides(c.shape, [M, N])
+  var cBatchOffs: seq[int] = @[]
+  var cRowStride, cColStride = 0
+  var biasColVec = false
+  if hasC and batchCount > 0:
+    cStr = broadcastStrides(c.shape, outDims)
+    cRowStride = cStr[^2]
+    cColStride = cStr[^1]
+    cBatchOffs = batchAxisOffsets(cStr[0 ..< aLast2], aBatchDims)
+    biasColVec = cColStride == 1
+    if biasColVec:
+      for ax in 0 ..< aLast2 + 1:
+        if cStr[ax] != 0: biasColVec = false; break
+    if c.numel == 1: biasColVec = true
   let alpha = float64(op.alpha)
   let beta = float64(op.beta)
+  let applyC = hasC and beta != 0.0
+  check(op.fusedAct in {0'u8, 3'u8}, "Gemm: unsupported fusedAct " & $op.fusedAct)
   when defined(macosx) and not defined(tractNoAmx):
     if dt == dtF32:
       let ap = cast[ptr UncheckedArray[float32]](addr a.data[0])
       let bp = cast[ptr UncheckedArray[float32]](addr b.data[0])
       let dp = cast[ptr UncheckedArray[float32]](addr outp.data[0])
-      if hasC and cStr[0] == N and cStr[1] == 1:
-        let cp = cast[ptr UncheckedArray[float32]](addr c.data[0])
-        copyMem(dp, cp, M * N * sizeof(float32))
-        amxSgemmRowMajor(M, N, K, ap, bp, dp, op.transA, op.transB,
-                         float32(alpha), float32(beta))
+      let cp = if applyC: cast[ptr UncheckedArray[float32]](addr c.data[0]) else: nil
+      var scaledBias: seq[float32]
+      var sbPtr: ptr UncheckedArray[float32] = nil
+      if applyC and biasColVec:
+        scaledBias = newSeq[float32](N)
+        if c.numel == 1:
+          for j in 0 ..< N: scaledBias[j] = float32(beta) * cp[0]
+        else:
+          for j in 0 ..< N: scaledBias[j] = float32(beta) * cp[j]
+        sbPtr = cast[ptr UncheckedArray[float32]](addr scaledBias[0])
+      let aMatElems = a.shape[aLast2] * a.shape[aLast2 + 1]
+      for bi in 0 ..< batchCount:
+        let aOff = bi * aMatElems
+        let oOff = bi * M * N
+        amxSgemmRowMajor(M, N, K, addr ap[aOff], bp, addr dp[oOff],
+                         op.transA, op.transB, float32(alpha), 0.0'f32)
+      if biasColVec or not applyC:
+        var ejob = GemmEpiJob(dp: dp, bias: (if applyC: sbPtr else: nil),
+                              totalRows: batchCount * M, N: N, act: op.fusedAct)
+        if batchCount * M * N >= 131_072 and threadCount() > 1:
+          let nChunks = min(batchCount * M, threadCount())
+          if nChunks > 1:
+            parallelFor(nChunks, gemmEpiChunk, addr ejob)
+          else:
+            gemmEpiRows(addr ejob, 0, ejob.totalRows)
+        else:
+          gemmEpiRows(addr ejob, 0, ejob.totalRows)
       else:
-        amxSgemmRowMajor(M, N, K, ap, bp, dp, op.transA, op.transB,
-                         float32(alpha), 0.0'f32)
-        if hasC:
-          let cp = cast[ptr UncheckedArray[float32]](addr c.data[0])
+        # General C broadcasting (not a simple per-column vector).
+        let b32 = float32(beta)
+        for bi in 0 ..< batchCount:
+          let cBase = cBatchOffs[bi]
+          let oBase = bi * M * N
           for i in 0 ..< M:
+            let row = oBase + i * N
+            let cRow = cBase + i * cRowStride
             for j in 0 ..< N:
-              dp[i * N + j] = dp[i * N + j] + float32(beta) * cp[i * cStr[0] + j * cStr[1]]
+              var v = dp[row + j] + b32 * cp[cRow + j * cColStride]
+              if op.fusedAct == 3'u8: v = geluExactF32Val(v)
+              dp[row + j] = v
       if outDt != dt:
         return outp.convertTo(outDt)
       return outp
@@ -948,30 +1263,40 @@ proc evalGemm*(op: Op, inputs: openArray[Tensor]): Tensor =
     let bp = cast[ptr UncheckedArray[Elem]](addr b.data[0])
     let dp = cast[ptr UncheckedArray[Elem]](addr outp.data[0])
     let cp = if hasC: cast[ptr UncheckedArray[Elem]](addr c.data[0]) else: nil
-    for i in 0..<M:
-      for j in 0..<N:
-        when Elem is SomeFloat:
-          var acc = 0.0
-          for k in 0..<K:
-            let av = if op.transA: ap[k * M + i] else: ap[i * K + k]
-            let bv = if op.transB: bp[j * K + k] else: bp[k * N + j]
-            acc += float64(av) * float64(bv)
-          var z = alpha * acc
-          if hasC:
-            let co = i * cStr[0] + j * cStr[1]
-            z += beta * float64(cp[co])
-          dp[i * N + j] = Elem(z)
-        else:
-          var acc = Elem(0)
-          for k in 0..<K:
-            let av = if op.transA: ap[k * M + i] else: ap[i * K + k]
-            let bv = if op.transB: bp[j * K + k] else: bp[k * N + j]
-            acc += av * bv
-          var z = Elem(alpha * float64(acc))
-          if hasC:
-            let co = i * cStr[0] + j * cStr[1]
-            z += Elem(beta * float64(cp[co]))
-          dp[i * N + j] = z
+    let aMatElems = a.shape[aLast2] * a.shape[aLast2 + 1]
+    for bi in 0 ..< batchCount:
+      let aBase = bi * aMatElems
+      let oBase = bi * M * N
+      let cBase = if hasC: cBatchOffs[bi] else: 0
+      for i in 0..<M:
+        for j in 0..<N:
+          when Elem is SomeFloat:
+            var acc = 0.0
+            for k in 0..<K:
+              let av = if op.transA: ap[aBase + k * M + i] else: ap[aBase + i * K + k]
+              let bv = if op.transB: bp[j * K + k] else: bp[k * N + j]
+              acc += float64(av) * float64(bv)
+            var z = alpha * acc
+            if hasC:
+              let co = cBase + i * cRowStride + j * cColStride
+              z += beta * float64(cp[co])
+            dp[oBase + i * N + j] = Elem(z)
+          else:
+            var acc = Elem(0)
+            for k in 0..<K:
+              let av = if op.transA: ap[aBase + k * M + i] else: ap[aBase + i * K + k]
+              let bv = if op.transB: bp[j * K + k] else: bp[k * N + j]
+              acc += av * bv
+            var z = Elem(alpha * float64(acc))
+            if hasC:
+              let co = cBase + i * cRowStride + j * cColStride
+              z += Elem(beta * float64(cp[co]))
+            dp[oBase + i * N + j] = z
+  withNumericType(dt):
+    when Elem is SomeFloat:
+      if op.fusedAct == 3'u8:
+        let p = cast[ptr UncheckedArray[Elem]](addr outp.data[0])
+        geluRange[Elem](false, p, p, 0, outp.numel)
   if outDt != dt:
     outp = outp.convertTo(outDt)
   outp

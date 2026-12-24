@@ -1,0 +1,359 @@
+## Numerical correctness tests for optimized CPU kernels (Softmax, Transpose,
+## LayerNorm, GELU, Erf, Gemm) against trusted math reference formulas.
+
+import std/[math, random, sequtils]
+import tract
+import tract/eval
+
+proc makeSoftmaxOp(): Op =
+  result = newOp(okSoftmax)
+  result.axis = -1
+  result.hasAxis = true
+
+proc transposeOp(perm: openArray[int]): Op =
+  result = newOp(okTranspose)
+  result.axes = @perm
+  result.hasAxes = true
+
+proc refSoftmax(x: seq[float64], isLog: bool): seq[float64] =
+  result = newSeq[float64](x.len)
+  if x.len == 0: return
+  var mx = -Inf
+  for v in x:
+    if v > mx or v != v: mx = v
+  var sum = 0.0
+  for i, v in x:
+    let e = exp(v - mx)
+    result[i] = e
+    sum += e
+  if isLog:
+    let lsum = ln(sum)
+    for i, v in x: result[i] = v - mx - lsum
+  else:
+    for i in 0 ..< x.len: result[i] = result[i] / sum
+
+proc randData(n: int, lo, hi: float, seed: int): seq[float32] =
+  var r = initRand(seed)
+  result = newSeq[float32](n)
+  for i in 0 ..< n: result[i] = float32(r.rand(lo .. hi))
+
+proc checkClose(a: seq[float64], b: seq[float64], tol: float64, label: string) =
+  doAssert a.len == b.len, label & ": length mismatch"
+  for i in 0 ..< a.len:
+    let ok = if a[i].isNaN: b[i].isNaN
+             elif a[i] == Inf: b[i] == Inf
+             elif a[i] == -Inf: b[i] == -Inf
+             else: abs(a[i] - b[i]) <= tol + tol * abs(b[i])
+    doAssert ok, label & ": mismatch at " & $i & ": got " & $a[i] & " want " & $b[i]
+
+# --- Softmax: shapes, axes, extreme values, LogSoftmax, NaN/Inf ---------------
+
+for shape in [@[1, 12, 197, 64], @[1, 12, 197, 197], @[5, 7, 13], @[2, 3, 4, 5], @[1, 1]]:
+  for axis in [0, shape.len - 1, shape.len div 2]:
+    let data = randData(shapeNumel(shape), -15, 15, shape.len * 31 + axis)
+    let t = tensor(shape, data)
+    for kind in [okSoftmax, okLogSoftmax]:
+      let op = newOp(kind)
+      op.axis = axis
+      op.hasAxis = true
+      let outT = evalOp(op, [t], 1)[0]
+      doAssert outT.shape == shape
+      let got = outT.toFloats()
+      # Reference per row along `axis` (strided inner).
+      let outer = prodInts(shape[0 ..< axis])
+      let inner = prodInts(shape[axis + 1 ..< shape.len])
+      let dimA = shape[axis]
+      var want = newSeq[float64](got.len)
+      for o in 0 ..< outer:
+        for j in 0 ..< inner:
+          var row = newSeq[float64](dimA)
+          for k in 0 ..< dimA: row[k] = float64(data[(o * dimA + k) * inner + j])
+          let r = refSoftmax(row, kind == okLogSoftmax)
+          for k in 0 ..< dimA: want[(o * dimA + k) * inner + j] = r[k]
+      checkClose(got, want, 1e-5, "Softmax axis=" & $axis & " shape=" & $shape)
+
+# Extreme values (large/small, +/-1000, all equal, Inf/NaN propagation).
+for vals in [@[-1000.0'f32, 0.0, 1000.0], @[1000.0'f32, 1000.0, 1000.0],
+             @[-1e-8'f32, 0.0'f32, 1e-8'f32], @[0.0'f32, -200.0'f32, -300.0'f32]]:
+  let op = makeSoftmaxOp()
+  let outT = evalOp(op, [tensor(@[vals.len], vals)], 1)[0]
+  let refP = refSoftmax(vals.mapIt(float64(it)), false)
+  checkClose(outT.toFloats(), refP, 1e-5, "Softmax extreme")
+
+let nanT = tensor(@[2, 3], [1.0'f32, NaN.float32, 3.0, 1.0, 2.0, 3.0])
+let smNaN = evalOp(makeSoftmaxOp(), [nanT], 1)[0].toFloats()
+doAssert smNaN[0].isNaN and smNaN[1].isNaN and smNaN[2].isNaN, "NaN row must propagate NaN"
+doAssert abs(smNaN[3] - 0.09003057) < 1e-5, "Non-NaN row must stay clean"
+
+# --- Transpose: identity, 2D, attention perms, arbitrary N-D, non-square ------
+
+let idT = tensor(@[3, 4], randData(12, -1, 1, 5))
+let idOut = evalOp(transposeOp([0, 1]), [idT], 1)[0]
+doAssert idOut.shape == @[3, 4]
+checkClose(idOut.toFloats(), idT.toFloats(), 1e-12, "Identity transpose")
+
+proc refTranspose(shape: openArray[int], perm: openArray[int], vals: seq[float32]): seq[float32] =
+  var outShape: seq[int]
+  for p in perm: outShape.add shape[p]
+  result = newSeq[float32](shapeNumel(shape))
+  var inStr: seq[int]
+  var s = 1
+  for i in countdown(shape.len - 1, 0):
+    inStr.add s
+    s *= shape[i]
+  # reverse inStr
+  var revStr = newSeq[int](inStr.len)
+  for i in 0 ..< inStr.len: revStr[i] = inStr[inStr.len - 1 - i]
+  let inStrides = revStr
+  var outStrides = newSeq[int](outShape.len)
+  var so = 1
+  for i in countdown(outShape.len - 1, 0):
+    outStrides[i] = so
+    so *= outShape[i]
+  for oi in 0 ..< result.len:
+    var rem = oi
+    var inOff = 0
+    for ax in 0 ..< outShape.len:
+      let c = rem div outStrides[ax]
+      rem = rem mod outStrides[ax]
+      inOff += c * inStrides[perm[ax]]
+    result[oi] = vals[inOff]
+
+for tc in [
+  (shape: @[5, 7], perm: @[1, 0]),
+  (shape: @[1, 12, 197, 64], perm: @[0, 2, 1, 3]),
+  (shape: @[1, 197, 12, 64], perm: @[0, 2, 1, 3]),
+  (shape: @[2, 3, 4, 5], perm: @[3, 1, 0, 2]),
+  (shape: @[3, 4, 5, 6, 2], perm: @[4, 2, 0, 3, 1]),
+  (shape: @[7, 9, 11], perm: @[2, 1, 0]),
+  (shape: @[2, 3, 4], perm: @[1, 0, 2]),  # inner axis not contiguous -> generic path
+]:
+  let n = shapeNumel(tc.shape)
+  var seqVals = newSeq[float32](n)
+  for i in 0 ..< n: seqVals[i] = float32(i)
+  let t = tensor(tc.shape, seqVals)
+  let outT = evalOp(transposeOp(tc.perm), [t], 1)[0]
+  var outShape: seq[int]
+  for p in tc.perm: outShape.add tc.shape[p]
+  doAssert outT.shape == outShape
+  checkClose(outT.toFloats(), refTranspose(tc.shape, tc.perm, seqVals).mapIt(float64(it)), 1e-12,
+             "Transpose " & $tc.shape & " perm=" & $tc.perm)
+
+# --- GELU and Erf accuracy over wide range + special values -------------------
+
+let gxData = randData(4097, -12, 12, 77)
+let gxT = tensor(@[gxData.len], gxData)
+let geluOp = newOp(okGelu)
+let geluOut = evalOp(geluOp, [gxT], 1)[0].toFloats()
+var geluWant: seq[float64]
+for v in gxData:
+  geluWant.add 0.5 * float64(v) * (1.0 + erf(float64(v) / sqrt(2.0)))
+checkClose(geluOut, geluWant, 1e-5, "Exact GELU")
+
+let tanhGeluOp = newOp(okGelu)
+tanhGeluOp.mode = "tanh"
+let tanhOut = evalOp(tanhGeluOp, [gxT], 1)[0].toFloats()
+var tanhWant: seq[float64]
+let kGelu = sqrt(2.0 / PI)
+for v in gxData:
+  let x = float64(v)
+  tanhWant.add 0.5 * x * (1.0 + tanh(kGelu * (x + 0.044715 * x * x * x)))
+checkClose(tanhOut, tanhWant, 1e-5, "Tanh GELU")
+
+let erfOut = evalOp(newOp(okErf), [gxT], 1)[0].toFloats()
+var erfWant: seq[float64]
+for v in gxData: erfWant.add erf(float64(v))
+checkClose(erfOut, erfWant, 1e-5, "Erf")
+
+# --- LayerNorm: different axes, epsilon, broadcast gamma/beta, f64 ------------
+
+for tc in [(shape: @[3, 5, 16], axis: -1), (shape: @[3, 5, 16], axis: 1), (shape: @[4, 32], axis: -1)]:
+  let shape = tc.shape
+  let axis = if tc.axis < 0: shape.len + tc.axis else: tc.axis
+  let data = randData(shapeNumel(shape), -5, 5, 91 + axis)
+  let t = tensor(shape, data)
+  let normDims = shape[axis ..< shape.len]
+  let D = prodInts(normDims)
+  let eps = 1e-5'f32
+  let op = newOp(okLayerNorm)
+  op.axis = axis
+  op.hasAxis = true
+  op.epsilon = eps
+  let gamma = randData(D, 0.5, 1.5, 100)
+  let beta = randData(D, -0.5, 0.5, 101)
+  let outT = evalOp(op, [t, tensor(normDims, gamma), tensor(normDims, beta)], 1)[0]
+  let got = outT.toFloats()
+  let outer = prodInts(shape[0 ..< axis])
+  for o in 0 ..< outer:
+    let base = o * D
+    var mean = 0.0
+    for i in 0 ..< D: mean += float64(data[base + i])
+    mean /= float64(D)
+    var variance = 0.0
+    for i in 0 ..< D:
+      let d = float64(data[base + i]) - mean
+      variance += d * d
+    variance /= float64(D)
+    let inv = 1.0 / sqrt(variance + float64(eps))
+    for i in 0 ..< D:
+      let want = (float64(data[base + i]) - mean) * inv * float64(gamma[i]) + float64(beta[i])
+      doAssert abs(got[base + i] - want) < 1e-5, "LayerNorm mismatch"
+
+# --- Gemm semantics: alpha/beta, transA/transB, bias broadcasting -------------
+
+proc checkGemm(M, K, N: int, transA, transB: bool, withBias: bool, biasKind: int) =
+  let aShape = if transA: @[K, M] else: @[M, K]
+  let bShape = if transB: @[N, K] else: @[K, N]
+  let a = randData(M * K, -2, 2, 501)
+  let b = randData(K * N, -2, 2, 502)
+  let op = newOp(okGemm)
+  op.alpha = 1.5'f32
+  op.beta = 0.75'f32
+  op.transA = transA
+  op.transB = transB
+  var inputs: seq[Tensor] = @[tensor(aShape, a), tensor(bShape, b)]
+  var biasVals: seq[float32]
+  if withBias:
+    if biasKind == 0:
+      biasVals = randData(N, -1, 1, 503)
+      inputs.add tensor(@[N], biasVals)
+    elif biasKind == 1:
+      biasVals = randData(M * N, -1, 1, 503)
+      inputs.add tensor(@[M, N], biasVals)
+    else:
+      biasVals = @[2.5'f32]
+      inputs.add scalar(2.5'f32)
+  let outT = evalOp(op, inputs, 1)[0]
+  doAssert outT.shape == @[M, N]
+  let got = outT.toFloats()
+  for i in 0 ..< M:
+    for j in 0 ..< N:
+      var acc = 0.0
+      for k in 0 ..< K:
+        let av = if transA: a[k * M + i] else: a[i * K + k]
+        let bv = if transB: b[j * K + k] else: b[k * N + j]
+        acc += float64(av) * float64(bv)
+      var want = 1.5 * acc
+      if withBias:
+        let bv = if biasKind == 0: biasVals[j] elif biasKind == 1: biasVals[i * N + j] else: biasVals[0]
+        want += 0.75 * float64(bv)
+      doAssert abs(got[i * N + j] - want) < 1e-3,
+        "Gemm mismatch transA=" & $transA & " transB=" & $transB & " biasKind=" & $biasKind
+
+for ta in [false, true]:
+  for tb in [false, true]:
+    for bk in 0 ..< 3:
+      checkGemm(17, 23, 31, ta, tb, true, bk)
+    checkGemm(9, 11, 13, ta, tb, false, 0)
+
+
+# --- Fused operator kernel semantics + explicit errors ------------------------
+
+block:
+  # Fused Gemm epilogue exact GELU (fusedAct = 3) with bias, f32 and f64.
+  let M = 19; let K = 23; let N = 31
+  for dt in [dtF32, dtF64]:
+    let a = randData(M * K, -2, 2, 601)
+    let b = randData(K * N, -2, 2, 602)
+    let biasV = randData(N, -0.5, 0.5, 603)
+    let op = newOp(okGemm)
+    op.alpha = 1.0'f32
+    op.beta = 1.0'f32
+    op.fusedAct = 3'u8
+    var aT = tensor(@[M, K], a)
+    var bT = tensor(@[K, N], b)
+    var biasT = tensor(@[N], biasV)
+    if dt == dtF64:
+      aT = aT.convertTo(dtF64); bT = bT.convertTo(dtF64); biasT = biasT.convertTo(dtF64)
+    let outT = evalOp(op, [aT, bT, biasT], 1)[0]
+    let got = outT.toFloats()
+    for i in 0 ..< M:
+      for j in 0 ..< N:
+        var acc = 0.0
+        for k in 0 ..< K: acc += float64(a[i * K + k]) * float64(b[k * N + j])
+        let v = acc + float64(biasV[j])
+        let want = 0.5 * v * (1.0 + erf(v / sqrt(2.0)))
+        doAssert abs(got[i * N + j] - want) < 2e-5, "fused Gemm BiasGelu kernel mismatch"
+
+# LayerNorm with fusedAdd (residual input at index 3).
+block:
+  let shape = @[6, 48]
+  let x = randData(6 * 48, -3, 3, 701)
+  let r = randData(6 * 48, -3, 3, 702)
+  let g = randData(48, 0.5, 1.5, 703)
+  let b = randData(48, -0.5, 0.5, 704)
+  let op = newOp(okLayerNorm)
+  op.axis = -1
+  op.hasAxis = true
+  op.epsilon = 1e-5'f32
+  op.fusedAdd = true
+  let outT = evalOp(op, [tensor(shape, x), tensor([48], g), tensor([48], b), tensor(shape, r)], 1)[0]
+  let got = outT.toFloats()
+  for row in 0 ..< 6:
+    let base = row * 48
+    var mean = 0.0
+    for i in 0 ..< 48: mean += float64(x[base + i]) + float64(r[base + i])
+    mean /= 48.0
+    var variance = 0.0
+    for i in 0 ..< 48:
+      let d = (float64(x[base + i]) + float64(r[base + i])) - mean
+      variance += d * d
+    variance /= 48.0
+    let inv = 1.0 / sqrt(variance + 1e-5)
+    for i in 0 ..< 48:
+      let want = (float64(x[base + i]) + float64(r[base + i]) - mean) * inv * float64(g[i]) + float64(b[i])
+      doAssert abs(got[base + i] - want) < 1e-5
+
+# Explicit errors on unsupported fused flags instead of silent fallback.
+block:
+  var raised = false
+  let op = newOp(okGemm)
+  op.alpha = 1.0'f32; op.beta = 1.0'f32
+  op.fusedAct = 2'u8
+  try:
+    discard evalOp(op, [tensor([2, 2], [1.0'f32, 0, 0, 1]), ones(dtF32, [2, 2])], 1)
+  except TractError:
+    raised = true
+  doAssert raised, "unsupported Gemm fusedAct must raise TractError"
+
+block:
+  var raised = false
+  let op = newOp(okLayerNorm)
+  op.fusedAdd = true
+  try:
+    discard evalOp(op, [ones(dtF32, [2, 4]), ones(dtF32, [4])], 1)
+  except TractError:
+    raised = true
+  doAssert raised, "LayerNorm fusedAdd without 4th input must raise TractError"
+
+
+
+# SkipLayerNorm with broadcasting operands (A [1, D], B [R, D] -> [R, D]).
+block:
+  let aData = randData(16, -2, 2, 801)
+  let bData = randData(4 * 16, -2, 2, 802)
+  let g = ones(dtF32, [16])
+  let b = zeros(dtF32, [16])
+  let op = newOp(okLayerNorm)
+  op.axis = -1
+  op.hasAxis = true
+  op.epsilon = 1e-5'f32
+  op.fusedAdd = true
+  let outT = evalOp(op, [tensor([1, 16], aData), g, b, tensor([4, 16], bData)], 1)[0]
+  doAssert outT.shape == @[4, 16]
+  let got = outT.toFloats()
+  for row in 0 ..< 4:
+    var mean = 0.0
+    for i in 0 ..< 16: mean += float64(aData[i]) + float64(bData[row * 16 + i])
+    mean /= 16.0
+    var variance = 0.0
+    for i in 0 ..< 16:
+      let d = (float64(aData[i]) + float64(bData[row * 16 + i])) - mean
+      variance += d * d
+    variance /= 16.0
+    let inv = 1.0 / sqrt(variance + 1e-5)
+    for i in 0 ..< 16:
+      let want = (float64(aData[i]) + float64(bData[row * 16 + i]) - mean) * inv
+      doAssert abs(got[row * 16 + i] - want) < 1e-5, "broadcast SkipLayerNorm kernel mismatch"
+
+echo "kernel tests passed"
