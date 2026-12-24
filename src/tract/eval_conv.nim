@@ -921,6 +921,9 @@ proc im2colChunk[T](arg: pointer, chunk, nChunks: int) {.nimcall, gcsafe.} =
   im2colRange[T](t.xp, t.cp, t.N, t.IC, t.IH, t.IW, t.OH, t.OW,
                  t.KH, t.KW, t.sh, t.sw, t.dh, t.dw, t.pbH, t.pbW, u0, u1)
 
+var tlsIm2colRaw {.threadvar.}: pointer
+var tlsIm2colRawCap {.threadvar.}: int
+
 proc runIm2colGemm[T](xp, wp, bp, outp, sp: ptr UncheckedArray[T],
                       N, IC, IH, IW, OC, OH, OW: int,
                       KH, KW, sh, sw, dh, dw, pbH, pbW: int,
@@ -929,8 +932,24 @@ proc runIm2colGemm[T](xp, wp, bp, outp, sp: ptr UncheckedArray[T],
   let K = IC * kHW
   let outHW = OH * OW
   let total = N * K * outHW
-  var col = newSeqUninit[T](total)
-  let cp = cast[ptr UncheckedArray[T]](addr col[0])
+  # Reuse a bounded thread-local scratch buffer (up to ~32 MB) across conv calls
+  # instead of allocating and dropping a fresh multi-MB seq per layer. Larger
+  # one-off im2col matrices use a regular GC-managed seq freed at scope exit.
+  const colReuseMaxBytes = 32 * 1024 * 1024
+  let colBytes = total * sizeof(T)
+  var bigColRaw: pointer = nil
+  defer:
+    if bigColRaw != nil: dealloc(bigColRaw)
+  var cp: ptr UncheckedArray[T]
+  if colBytes <= colReuseMaxBytes:
+    if tlsIm2colRaw == nil or tlsIm2colRawCap < colBytes:
+      if tlsIm2colRaw != nil: dealloc(tlsIm2colRaw)
+      tlsIm2colRawCap = max(colBytes, 4096)
+      tlsIm2colRaw = alloc(tlsIm2colRawCap)
+    cp = cast[ptr UncheckedArray[T]](tlsIm2colRaw)
+  else:
+    bigColRaw = alloc(max(colBytes, 1))
+    cp = cast[ptr UncheckedArray[T]](bigColRaw)
   let units = N * IC * kHW
   let nt = threadCount()
   if nt > 1 and total >= 150_000 and units >= 2:

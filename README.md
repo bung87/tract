@@ -314,21 +314,21 @@ the golden-output `--check-ref` comparisons:
 | Erf [1,197,3072] | 1.781 | 1.780 | 1.773 |
 | LayerNorm [1,197,3072] | 0.172 | 0.163 | 0.164 |
 | LayerNorm [1,197,768] | 0.042 | 0.041 | 0.041 |
-| Graph MatMul+Bias [1,197,768]x[768,3072] | 1.791 | 1.796 | 6.357 |
-| Graph MatMul+Bias [1,197,3072]x[3072,768] | 1.591 | 1.517 | 6.838 |
-| Graph MatMul+Bias [1,197,768]x[768,768] | 0.317 | 0.316 | 1.388 |
-| Graph MatMul+Bias 2D [197,768]x[768,3072] | 2.079 | 1.922 | 6.958 |
+| Graph MatMul+Bias [1,197,768]x[768,3072] | 1.791 | 1.796 | 6.213 |
+| Graph MatMul+Bias [1,197,3072]x[3072,768] | 1.591 | 1.517 | 6.169 |
+| Graph MatMul+Bias [1,197,768]x[768,768] | 0.317 | 0.316 | 1.305 |
+| Graph MatMul+Bias 2D [197,768]x[768,3072] | 2.079 | 1.922 | 6.229 |
 | Graph exact GELU subgraph [1,197,3072] | 2.076 | 2.007 | 2.025 |
-| Graph MatMul+Bias+GELU [1,197,768]x[768,3072] | 2.955 | 3.007 | 7.318 |
+| Graph MatMul+Bias+GELU [1,197,768]x[768,3072] | 2.955 | 3.007 | 7.063 |
 | Graph LayerNorm alone [1,197,768] | 0.043 | 0.042 | 0.042 |
 | Graph Residual Add+LayerNorm [1,197,768] | 0.054 | 0.054 | 0.054 |
 
 The pure-Nim `Gemm` fallback (parallel 4x16 SIMD tiles over 256-column L2
-panels, fused bias/GELU epilogue) runs `MatMul+Bias [1,197,768]x[768,3072]` in
-~6.36 ms vs ~59.6 ms for the previous pure-Nim row-band loop (~9.4× faster)
-and ~558 ms for the original pre-BLAS strided loop (~88× faster). It also
-handles `transA`/`transB` via packed B instead of falling back to a scalar
-triple loop.
+panels, fused bias/GELU epilogue, stack-backed batch offsets) runs
+`MatMul+Bias [1,197,768]x[768,3072]` in ~6.2 ms vs ~59.6 ms for the previous
+pure-Nim row-band loop (~9.6× faster) and ~558 ms for the original pre-BLAS
+strided loop (~90× faster). It also handles `transA`/`transB` via packed B
+instead of falling back to a scalar triple loop.
 
 ### Cross-engine ViT inference check (`Falconsai/nsfw_image_detection`)
 
