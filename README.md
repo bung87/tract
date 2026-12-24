@@ -1,6 +1,7 @@
 # tract (Nim port)
 
 [![CI](https://github.com/bung87/tract/actions/workflows/ci.yml/badge.svg)](https://github.com/bung87/tract/actions/workflows/ci.yml)
+[![Nimble](https://img.shields.io/badge/nimble-tract-yellow.svg)](https://nimble.directory/pkg/tract)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE)
 
 A tiny, no-nonsense, self-contained neural network inference engine for Nim,
@@ -24,7 +25,13 @@ dependencies** — only the Nim standard library.
 
 ## Install / use as a Nimble package
 
-Install straight from GitHub (requires Nim >= 2.0 and Nimble):
+Install from the Nimble package directory (requires Nim >= 2.0 and Nimble):
+
+```sh
+nimble install tract
+```
+
+Or install the latest development version straight from GitHub:
 
 ```sh
 nimble install https://github.com/bung87/tract@#head
@@ -37,15 +44,12 @@ nimble build          # builds the `tract` CLI
 nimble test           # runs the test suite
 ```
 
-To use it from another project, either `nimble develop` inside this directory
-or add it as a dependency in your `.nimble` file:
+To use it from another project, add it as a dependency in your `.nimble` file
+(or run `nimble develop` inside a checkout):
 
 ```nim
-requires "https://github.com/bung87/tract@#head"
+requires "tract >= 0.3.0"
 ```
-
-Once the package is listed in the [Nimble package directory](https://github.com/nim-lang/packages),
-`requires "tract >= 0.1.0"` will work as usual.
 
 ## Quick start
 
