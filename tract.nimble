@@ -1,5 +1,5 @@
 # Package
-version       = "0.2.0"
+version       = "0.3.0"
 author        = "bung87"
 description   = "Nim port of tract: a tiny, no-nonsense, self-contained neural network inference engine (ONNX)"
 license       = "MIT or Apache-2.0"

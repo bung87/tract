@@ -2,12 +2,54 @@
 
 ## Unreleased
 
+## 0.3.0 - 2026-12-24
+
+- Performance: runtime auto-detected system BLAS (`src/tract/sysblas.nim`)
+  resolved via `dlopen`/`dlsym` with no compile-time external dependency:
+  - Accelerate preferred on macOS, OpenBLAS preferred on other POSIX platforms;
+    generic `libblas.so*` only accepted when OpenBLAS-backed (avoids reference
+    Netlib BLAS). `-d:tractNoBlas` disables runtime BLAS.
+  - `MatMul`/`Gemm` use `cblas_sgemm`; vector `MatMul` (`M=1` or `N=1`) uses
+    `cblas_sgemv`. Large batched MatMul/GEMV runs on our worker pool with
+    single-threaded BLAS per worker and exact save/restore of prior BLAS
+    threading modes (`BLASSetThreading`/`BLASGetThreading` on Accelerate,
+    `openblas_set_num_threads` on OpenBLAS).
+- Performance: pure-Nim `MatMul`/`Gemm` fallback rewritten to parallel 4x16
+  stack-accumulator SIMD tiles over 256-column L2 panels with fused bias/GELU
+  epilogue, plus `transA`/`transB` support (packed B for `transB`). Pure-Nim
+  `MatMul+Bias [1,197,768]x[768,3072]` drops from ~59.6 ms to ~6.2 ms (~9.6x).
+  Pure-Nim GEMV (`N=1`/`M=1`) parallelized and vectorized.
+- Performance: non-AMX float32 1x1 / im2col convolutions use runtime BLAS where
+  faster (single-threaded main-thread slices on macOS, keeping the custom 4x16
+  kernel for large multi-core convs; outer-parallel single-threaded BLAS workers
+  on other POSIX hosts). `-d:tractNoAmx` on MobileNetV2 `--threads 1` improves
+  from ~12.0 ms to ~5.01 ms median. `-d:tractNoConvBlas` opts out of conv BLAS.
+- Performance: graph fusion and vectorized CPU kernels for ViT inference
+  (`MatMul+Bias+GELU` fused Gemm epilogue `fusedAct = 3`, residual+LayerNorm
+  `fusedAdd`, vectorized Softmax/Transpose/Gelu/Erf/LayerNorm). On
+  `Falconsai/nsfw_image_detection` optimized nodes drop from 709 to 540 and
+  latency improves to ~104.1 ms median with `-d:tractNoAmx` BLAS (110.6 ms AMX).
+- Memory: `MatMul`/`Gemm` outputs use uninitialized `newTensorRaw` (every element
+  is overwritten by all backends), batch offset tables live on the stack for
+  small batch counts (`alloc`/`defer` overflow for larger batches with no GC
+  heap allocation), and im2col reuses a bounded (32 MB) thread-local scratch
+  buffer instead of allocating a fresh multi-MB seq per conv.
+- Tooling: `tools/bench_ops.nim` honors `--runs`/`--warmup` for graphs, adds
+  `--min-ms` adaptive timing, and records `NimVersion` and iteration counts.
+- CI: cancel superseded runs per ref via workflow `concurrency`.
+- Docs: refreshed MobileNetV2, operator/fusion microbenchmark and ViT benchmark
+  tables with multi-round interleaved measurements and correct BLAS flag notes.
+
+## 0.2.0 - 2026-12-23
+
+- Added `If`/`Loop` subgraph lowering, LSTM and audio/TTS operators, faster
+  1D Conv and ONNX parsing; BLAS GEMV/GEMM and chunked AMX 1D convolution.
 - Performance: major CPU convolution speedup.
   - On macOS, float32 group-1 1x1 convolutions and im2col GEMMs use Accelerate
     AMX `cblas_sgemm` (`src/tract/amx.nim`) with outer `parallelFor` band
     splitting, thread-local single-threaded BLAS (`BLASSetThreading`, macOS 15+,
     dynamically resolved with main-thread fallback) and per-band fused
-    bias/activation/residual epilogue; `-d:tractNoAmx` opts out to pure Nim.
+    bias/activation/residual epilogue; `-d:tractNoAmx` skips AMX convs.
   - Fixed worker spin hang at pool shutdown when a worker skipped a closed job
     generation without updating `seenGen`.
   - Vector-FMA (NEON) 4x16 tiled 1x1 convolution kernel, K-unrolled, with
