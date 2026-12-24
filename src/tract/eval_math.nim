@@ -3,6 +3,8 @@ import std/math
 import errors, dtype, tensor, op, shapes, parallel
 when defined(macosx) and not defined(tractNoAmx):
   import amx
+when defined(posix):
+  import sysblas
 
 {.push boundChecks: off, overflowChecks: off, rangeChecks: off.}
 
@@ -1060,6 +1062,30 @@ proc matMulAll[T](a, b, outp: Tensor, M, N, K: int, aWasVec, bWasVec: bool) =
             amxSgemmRowMajor(M, N, K, addr ap[aOffs[bi]], addr bp[bOffs[bi]],
                              addr op64[bi * oSize])
         return
+  when defined(posix):
+    when T is float32:
+      if systemBlasAvailable():
+        var aOffs = newSeq[int](batchCount)
+        var bOffs = newSeq[int](batchCount)
+        var aBatchOff = 0
+        var bBatchOff = 0
+        var bIdx = newSeq[int](rank)
+        for bi in 0..<batchCount:
+          aOffs[bi] = aBatchOff * aSize
+          bOffs[bi] = bBatchOff * bSize
+          for ax in countdown(rank - 1, 0):
+            inc bIdx[ax]
+            aBatchOff += aStr[ax]
+            bBatchOff += bStr[ax]
+            if bIdx[ax] < outBatch[ax]: break
+            let over = bIdx[ax]
+            bIdx[ax] = 0
+            aBatchOff -= over * aStr[ax]
+            bBatchOff -= over * bStr[ax]
+        for bi in 0..<batchCount:
+          sysblas.sysSgemmRowMajor(M, N, K, addr ap[aOffs[bi]], addr bp[bOffs[bi]],
+                                   addr op64[bi * oSize])
+        return
   var idx = newSeq[int](rank)
   var aBatchOff = 0
   var bBatchOff = 0
@@ -1162,6 +1188,33 @@ proc gemmEpiChunk(arg: pointer, chunk, nChunks: int) {.nimcall, gcsafe.} =
   let r1 = ((chunk + 1) * j.totalRows) div nChunks
   gemmEpiRows(j, r0, r1)
 
+type GemmBandJob = object
+  ap, bp, dp: ptr UncheckedArray[float32]
+  M, N, K: int
+  alpha: float32
+
+proc gemmBandRows(j: ptr GemmBandJob, r0, r1: int) =
+  let N = j.N
+  let K = j.K
+  let alpha = j.alpha
+  for i in r0 ..< r1:
+    let aRow = i * K
+    let dRow = i * N
+    for n in 0 ..< N:
+      j.dp[dRow + n] = 0.0'f32
+    for k in 0 ..< K:
+      let av = alpha * j.ap[aRow + k]
+      if av == 0.0'f32: continue
+      let bRow = k * N
+      for n in 0 ..< N:
+        j.dp[dRow + n] = j.dp[dRow + n] + av * j.bp[bRow + n]
+
+proc gemmBandChunk(arg: pointer, chunk, nChunks: int) {.nimcall, gcsafe.} =
+  let j = cast[ptr GemmBandJob](arg)
+  let r0 = (chunk * j.M) div nChunks
+  let r1 = ((chunk + 1) * j.M) div nChunks
+  gemmBandRows(j, r0, r1)
+
 proc evalGemm*(op: Op, inputs: openArray[Tensor]): Tensor =
   let a0 = inputs[0]
   let b0 = inputs[1]
@@ -1210,28 +1263,54 @@ proc evalGemm*(op: Op, inputs: openArray[Tensor]): Tensor =
   let beta = float64(op.beta)
   let applyC = hasC and beta != 0.0
   check(op.fusedAct in {0'u8, 3'u8}, "Gemm: unsupported fusedAct " & $op.fusedAct)
-  when defined(macosx) and not defined(tractNoAmx):
-    if dt == dtF32:
-      let ap = cast[ptr UncheckedArray[float32]](addr a.data[0])
-      let bp = cast[ptr UncheckedArray[float32]](addr b.data[0])
-      let dp = cast[ptr UncheckedArray[float32]](addr outp.data[0])
-      let cp = if applyC: cast[ptr UncheckedArray[float32]](addr c.data[0]) else: nil
-      var scaledBias: seq[float32]
-      var sbPtr: ptr UncheckedArray[float32] = nil
-      if applyC and biasColVec:
-        scaledBias = newSeq[float32](N)
-        if c.numel == 1:
-          for j in 0 ..< N: scaledBias[j] = float32(beta) * cp[0]
-        else:
-          for j in 0 ..< N: scaledBias[j] = float32(beta) * cp[j]
-        sbPtr = cast[ptr UncheckedArray[float32]](addr scaledBias[0])
-      let aMatElems = a.shape[aLast2] * a.shape[aLast2 + 1]
+  if dt == dtF32:
+    let ap = cast[ptr UncheckedArray[float32]](addr a.data[0])
+    let bp = cast[ptr UncheckedArray[float32]](addr b.data[0])
+    let dp = cast[ptr UncheckedArray[float32]](addr outp.data[0])
+    let cp = if applyC: cast[ptr UncheckedArray[float32]](addr c.data[0]) else: nil
+    let aMatElems = a.shape[aLast2] * a.shape[aLast2 + 1]
+    var computed = false
+    when defined(macosx) and not defined(tractNoAmx):
       for bi in 0 ..< batchCount:
         let aOff = bi * aMatElems
         let oOff = bi * M * N
         amxSgemmRowMajor(M, N, K, addr ap[aOff], bp, addr dp[oOff],
                          op.transA, op.transB, float32(alpha), 0.0'f32)
+      computed = true
+    when defined(posix):
+      if not computed and systemBlasAvailable():
+        for bi in 0 ..< batchCount:
+          let aOff = bi * aMatElems
+          let oOff = bi * M * N
+          sysblas.sysSgemmRowMajor(M, N, K, addr ap[aOff], bp, addr dp[oOff],
+                                   op.transA, op.transB, float32(alpha), 0.0'f32)
+        computed = true
+    if not computed and not op.transA and not op.transB:
+      for bi in 0 ..< batchCount:
+        var bjob = GemmBandJob(ap: cast[ptr UncheckedArray[float32]](addr ap[bi * aMatElems]),
+                               bp: bp,
+                               dp: cast[ptr UncheckedArray[float32]](addr dp[bi * M * N]),
+                               M: M, N: N, K: K, alpha: float32(alpha))
+        if M * N * K >= 262_144 and threadCount() > 1:
+          let nChunks = min(M, threadCount())
+          if nChunks > 1:
+            parallelFor(nChunks, gemmBandChunk, addr bjob)
+          else:
+            gemmBandRows(addr bjob, 0, M)
+        else:
+          gemmBandRows(addr bjob, 0, M)
+      computed = true
+    if computed:
       if biasColVec or not applyC:
+        var scaledBias: seq[float32]
+        var sbPtr: ptr UncheckedArray[float32] = nil
+        if applyC and biasColVec:
+          scaledBias = newSeq[float32](N)
+          if c.numel == 1:
+            for j in 0 ..< N: scaledBias[j] = float32(beta) * cp[0]
+          else:
+            for j in 0 ..< N: scaledBias[j] = float32(beta) * cp[j]
+          sbPtr = cast[ptr UncheckedArray[float32]](addr scaledBias[0])
         var ejob = GemmEpiJob(dp: dp, bias: (if applyC: sbPtr else: nil),
                               totalRows: batchCount * M, N: N, act: op.fusedAct)
         if batchCount * M * N >= 131_072 and threadCount() > 1:
@@ -1243,7 +1322,6 @@ proc evalGemm*(op: Op, inputs: openArray[Tensor]): Tensor =
         else:
           gemmEpiRows(addr ejob, 0, ejob.totalRows)
       else:
-        # General C broadcasting (not a simple per-column vector).
         let b32 = float32(beta)
         for bi in 0 ..< batchCount:
           let cBase = cBatchOffs[bi]
