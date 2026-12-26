@@ -2,6 +2,52 @@
 
 ## Unreleased
 
+## 0.4.0 - 2026-12-26
+
+- Performance: faster vectorized float32 activations in `src/tract/eval_math.nim`:
+  - `erf` and exact `Gelu` use Abramowitz-Stegun 7.1.26 over vectorizable
+    `expF32Fast` (max abs error ~5.2e-7 for `erf`, ~4.7e-7 for `Gelu`; NaN/Inf
+    preserved), eliminating the 21-term serial Clenshaw recurrence and
+    per-element `sqrtf`. Standalone `Gelu` and `Erf` on `[1,197,3072]` drop
+    from ~1.8 ms to ~0.18 ms and ~0.15 ms on Apple M1 (4 threads). The fast
+    GELU path is shared by standalone `Gelu` and fused `Gemm`/GEMM epilogues.
+  - Added vectorizable `float32` `tanh` (`tanhF32Fast`), `Sigmoid` and `Silu`
+    kernels via `expF32Fast` (used by tanh GELU, unary `Tanh`, `Sigmoid`,
+    `Silu` and fused SiLU graphs).
+- Performance: strided `Softmax`/`LogSoftmax` (`inner != 1`) vectorizes over 4
+  contiguous inner lanes with `expF32Fast` instead of scalar `float64` `exp`
+  (~2.1x faster on `[1,8,197,197] axis=2`: ~0.42 ms to ~0.20 ms).
+- Performance: narrower graph fusion passes in `src/tract/optim.nim`:
+  - `Mul(Sigmoid(x), x)` (either operand order) fuses into `okSilu` (shared
+    `Sigmoid` consumers remain valid). Unfused SiLU subgraph on
+    `[1,197,3072]` drops from 0.264 ms to 0.153 ms on M1.
+  - Nonzero scalar `Mul` after `MatMul` (f32) folds into `MatMul.alpha`, and
+    after `Gemm` without a fused activation folds into `Gemm.alpha`/`beta`
+    (single-use producer outputs only); `MatMul+Bias -> Gemm` preserves
+    `MatMul.alpha`. Attention `QK^T*scale+Softmax` (`[1,12,197,197]`) drops
+    from 1.095 ms to 0.837 ms on M1.
+  - `Add` followed by `Softmax`/`LogSoftmax` fuses into Softmax (`fusedAdd`)
+    when the Add output is single-use and the bias layout is same-shape,
+    scalar or a last-axis broadcast vector: bias is applied inline in the
+    max/exp passes with no intermediate tensor (vector-bias Softmax block
+    ~0.97 ms to ~0.74 ms on `[1,12,197,197]`).
+- Performance: on macOS, 1x1 convs with `IC <= 32` and `HW >= 256` use the fused
+  4x16 NEON kernel instead of AMX `cblas_sgemm` plus a separate epilogue pass.
+- Performance: kernels that overwrite every output element now allocate with
+  `newTensorRaw` rather than zero-initializing (`newTensorUninit`), avoiding
+  redundant full-buffer writes on `Add`/binary ops, unary ops, `Softmax`,
+  `Transpose`, `Concat`, `Slice`, `Gather`, `Pad`, `Tile`, `Expand`, `Resize`,
+  pooling, normalization, reductions, `TopK` and quantization. `MaxPool` no
+  longer allocates and zero-fills its indices tensor when indices are not
+  requested. `ConvTranspose` keeps zero-initialized output because it
+  accumulates into it. MobileNetV2 4-thread min improves from ~3.26 ms to
+  ~2.98 ms on M1.
+- Internal: `newOp` initializes `alpha` to `1.0` for `okMatMul` and `okGemm`,
+  and `MatMul` kernels honor `op.alpha` across AMX, system BLAS and pure-Nim
+  paths.
+- Verification: all 6 test suites pass under default AMX, `-d:tractNoAmx`, and
+  `-d:tractNoAmx -d:tractNoBlas` builds; `bench_ops --check-ref` passes.
+
 ## 0.3.0 - 2026-12-24
 
 - Performance: runtime auto-detected system BLAS (`src/tract/sysblas.nim`)

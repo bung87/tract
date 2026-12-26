@@ -48,7 +48,7 @@ To use it from another project, add it as a dependency in your `.nimble` file
 (or run `nimble develop` inside a checkout):
 
 ```nim
-requires "tract >= 0.3.0"
+requires "tract >= 0.4.0"
 ```
 
 ## Quick start
@@ -106,7 +106,8 @@ let outputs = state.run(@[inputTensor])   # seq[Tensor]
   `MatMul`/`Gemm` `alpha` (and `Gemm` `beta`), `Sigmoid` + `Mul` SiLU pattern
   fusion, exact (erf) GELU subgraph recognition,
   `Gemm` + exact GELU epilogue fusion (BiasGelu), residual `Add` +
-  `LayerNormalization` fusion (SkipLayerNorm), and dead code elimination
+  `LayerNormalization` fusion (SkipLayerNorm), `Add` + `Softmax`/`LogSoftmax`
+  fusion into Softmax's reduction passes (`fusedAdd`), and dead code elimination
   (shared intermediate nodes are kept whenever other consumers or graph
   outputs still reference them).
 - `runtime.nim` — `Runnable`, `State`, `Runtime`.
@@ -237,7 +238,10 @@ The CPU runtime is tuned for convolution-heavy vision models (build with
   with condition-variable fallback when idle or on long jobs).
 - The graph executor releases intermediate tensors as soon as their last
   consumer finishes and reuses a flat slot table; global average pooling
-  uses independent vector accumulators.
+  uses independent vector accumulators. Elementwise, binary, softmax,
+  pooling, transpose, reduce and top-k kernels that overwrite every output
+  byte allocate uninitialized buffers (`newTensorRaw`) instead of zeroing
+  them first (and MaxPool only allocates its indices tensor when requested).
 
 Cross-engine end-to-end comparison on MobileNetV2 (`mobilenetv2-7.onnx`,
 f32, full graph optimizations enabled, Apple M1, macOS 27.3.1, re-measured
@@ -335,6 +339,16 @@ panels, fused bias/GELU epilogue, stack-backed batch offsets) runs
 pure-Nim row-band loop (~9.6× faster) and ~558 ms for the original pre-BLAS
 strided loop (~90× faster). It also handles `transA`/`transB` via packed B
 instead of falling back to a scalar triple loop.
+
+Re-checked 2026-12-26 on Apple M1 (4 threads, AMX default build, 0.4.0) after
+fast GELU/Erf, strided Softmax, narrow-`IC` 1x1 conv and `newTensorRaw`
+zero-fill removal changes: `Gelu` `[1,197,3072]` drops from ~1.8 ms to ~0.18 ms
+and `Erf` from ~1.8 ms to ~0.15 ms, strided `Softmax [1,8,197,197] axis=2` from
+~0.42 ms to ~0.20 ms, `Transpose 2D [768,3072]` from ~1.1 ms to ~0.85 ms, and
+MobileNetV2 min improves from ~3.26 ms to ~2.98 ms. New graph fusions on the
+same build cut an unfused SiLU subgraph (`Sigmoid+Mul`) on `[1,197,3072]` from
+0.264 ms to 0.153 ms and an attention `MatMul*scale+Softmax` block on
+`[1,12,197,197]` from 1.095 ms to 0.837 ms.
 
 ### Cross-engine ViT inference check (`Falconsai/nsfw_image_detection`)
 
