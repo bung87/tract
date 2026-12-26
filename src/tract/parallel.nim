@@ -82,18 +82,18 @@ when compileOption("threads"):
     proc performanceCoreCount(): int = 0
     {.emit: """
 #include <sched.h>
-#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 static int tractLinuxAffinityCpus(void) {
-  uint64_t words[16];
-  memset(words, 0, sizeof(words));
-  if (sched_getaffinity(0, sizeof(words), words) == 0) {
+  cpu_set_t set;
+  memset(&set, 0, sizeof(set));
+  if (sched_getaffinity(0, sizeof(set), &set) == 0) {
+    const unsigned char *p = (const unsigned char *)&set;
     int n = 0;
-    for (int i = 0; i < 16; i++) {
-      uint64_t w = words[i];
-      while (w) { w &= w - 1; n++; }
+    for (size_t i = 0; i < sizeof(set); i++) {
+      unsigned char b = p[i];
+      while (b) { b = (unsigned char)(b & (unsigned char)(b - 1)); n++; }
     }
     if (n > 0) return n;
   }
