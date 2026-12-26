@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 0.5.1 - 2026-12-26
+
+- Hotfix: fix Linux build failure under `-Werror=incompatible-pointer-types`
+  in `src/tract/parallel.nim` (`sched_getaffinity` now takes a `cpu_set_t`
+  buffer counted via raw bytes, no `uint64_t*` pointer type mismatch and no
+  `_GNU_SOURCE` macro dependency). `v0.5.0` failed to compile on Linux CI.
+
 ## 0.5.0 - 2026-12-26
 
 - Cross-platform runtime BLAS improvements (Linux servers and Windows):
