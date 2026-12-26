@@ -2,10 +2,10 @@
 ## normalization layers.
 import std/[math, sequtils]
 import errors, dtype, tensor, op, shapes
-import eval_math, parallel
+import eval_math, parallel, x86simd
 when defined(macosx) and not defined(tractNoAmx):
   import amx
-when defined(posix) and not defined(tractNoConvBlas) and not defined(tractNoBlas):
+when not defined(tractNoConvBlas) and not defined(tractNoBlas):
   import sysblas
 
 # Let LLVM fuse `acc += w * x` into vector FMA instructions (aarch64 `fmla.4s`).
@@ -108,9 +108,10 @@ const c1x1MR = 4
 const c1x1NR = 16
 const ChunkMult {.intdefine.} = 4
 
-proc conv1x1Range[T; ACT: static int; ADD: static bool](xp, wp, bp, outp, sp: ptr UncheckedArray[T],
-                     N, IC, OC, HW, ocStart, ocEnd: int,
-                     tileStart, tileEnd: int, doTail: bool, lo, hi: T) =
+template conv1x1RangeBody[T; ACT: static int; ADD: static bool](
+    xp, wp, bp, outp, sp: ptr UncheckedArray[T],
+    N, IC, OC, HW, ocStart, ocEnd: int,
+    tileStart, tileEnd: int, doTail: bool, lo, hi: T) {.dirty.} =
   ## Optimized 1x1 convolution (group 1, stride 1, no padding, no dilation):
   ## C[oc, hw] = bias[oc] + sum_ic W[oc, ic] * X[ic, hw].
   ## Tiled 4 output channels x 16 spatial columns: the 16 columns form four
@@ -244,6 +245,37 @@ proc conv1x1Range[T; ACT: static int; ADD: static bool](xp, wp, bp, outp, sp: pt
           inc oc
         inc n0
 
+proc conv1x1Range[T; ACT: static int; ADD: static bool](xp, wp, bp, outp, sp: ptr UncheckedArray[T],
+                     N, IC, OC, HW, ocStart, ocEnd: int,
+                     tileStart, tileEnd: int, doTail: bool, lo, hi: T) =
+  conv1x1RangeBody[T, ACT, ADD](xp, wp, bp, outp, sp, N, IC, OC, HW, ocStart, ocEnd, tileStart, tileEnd, doTail, lo, hi)
+
+when x86simd.x86TargetSupported:
+  proc conv1x1RangeAvx2[T; ACT: static int; ADD: static bool](xp, wp, bp, outp, sp: ptr UncheckedArray[T],
+                       N, IC, OC, HW, ocStart, ocEnd: int,
+                       tileStart, tileEnd: int, doTail: bool, lo, hi: T) {.
+      codegenDecl: "__attribute__((target(\"avx2,fma\"))) $# $#$#",
+      noinline, gcsafe.} =
+    conv1x1RangeBody[T, ACT, ADD](xp, wp, bp, outp, sp, N, IC, OC, HW, ocStart, ocEnd, tileStart, tileEnd, doTail, lo, hi)
+
+  proc conv1x1RangeAvx512[T; ACT: static int; ADD: static bool](xp, wp, bp, outp, sp: ptr UncheckedArray[T],
+                         N, IC, OC, HW, ocStart, ocEnd: int,
+                         tileStart, tileEnd: int, doTail: bool, lo, hi: T) {.
+      codegenDecl: "__attribute__((target(\"avx512f,fma\"))) $# $#$#",
+      noinline, gcsafe.} =
+    conv1x1RangeBody[T, ACT, ADD](xp, wp, bp, outp, sp, N, IC, OC, HW, ocStart, ocEnd, tileStart, tileEnd, doTail, lo, hi)
+
+proc conv1x1RangeDispatch[T; ACT: static int; ADD: static bool](xp, wp, bp, outp, sp: ptr UncheckedArray[T],
+                         N, IC, OC, HW, ocStart, ocEnd: int,
+                         tileStart, tileEnd: int, doTail: bool, lo, hi: T) {.gcsafe.} =
+  when x86simd.x86TargetSupported:
+    case x86simd.x86SimdLevel()
+    of 3: conv1x1RangeAvx512[T, ACT, ADD](xp, wp, bp, outp, sp, N, IC, OC, HW, ocStart, ocEnd, tileStart, tileEnd, doTail, lo, hi)
+    of 2: conv1x1RangeAvx2[T, ACT, ADD](xp, wp, bp, outp, sp, N, IC, OC, HW, ocStart, ocEnd, tileStart, tileEnd, doTail, lo, hi)
+    else: conv1x1Range[T, ACT, ADD](xp, wp, bp, outp, sp, N, IC, OC, HW, ocStart, ocEnd, tileStart, tileEnd, doTail, lo, hi)
+  else:
+    conv1x1Range[T, ACT, ADD](xp, wp, bp, outp, sp, N, IC, OC, HW, ocStart, ocEnd, tileStart, tileEnd, doTail, lo, hi)
+
 type
   Conv1x1Task[T] = object
     xp, wp, bp, outp, sp: ptr UncheckedArray[T]
@@ -258,7 +290,7 @@ proc conv1x1Chunk[T; ACT: static int; ADD: static bool](arg: pointer, chunk, nCh
     let t0 = (chunk * fullTiles) div nChunks
     let t1 = ((chunk + 1) * fullTiles) div nChunks
     if t1 <= t0: return
-    conv1x1Range[T, ACT, ADD](t.xp, t.wp, t.bp, t.outp, t.sp, t.N, t.IC, t.OC, t.HW,
+    conv1x1RangeDispatch[T, ACT, ADD](t.xp, t.wp, t.bp, t.outp, t.sp, t.N, t.IC, t.OC, t.HW,
                     0, t.OC, t0, t1, t1 == fullTiles, t.lo, t.hi)
   else:
     let blocks = (t.OC + c1x1MR - 1) div c1x1MR
@@ -266,7 +298,7 @@ proc conv1x1Chunk[T; ACT: static int; ADD: static bool](arg: pointer, chunk, nCh
     let b1 = ((chunk + 1) * blocks) div nChunks
     if b1 <= b0: return
     let ocEnd = min(t.OC, b1 * c1x1MR)
-    conv1x1Range[T, ACT, ADD](t.xp, t.wp, t.bp, t.outp, t.sp, t.N, t.IC, t.OC, t.HW,
+    conv1x1RangeDispatch[T, ACT, ADD](t.xp, t.wp, t.bp, t.outp, t.sp, t.N, t.IC, t.OC, t.HW,
                     b0 * c1x1MR, ocEnd, 0, t.HW div c1x1NR, true, t.lo, t.hi)
 
 proc conv1x1Launch[T; ACT: static int; ADD: static bool](xp, wp, bp, outp, sp: ptr UncheckedArray[T],
@@ -292,10 +324,10 @@ proc conv1x1Launch[T; ACT: static int; ADD: static bool](xp, wp, bp, outp, sp: p
                                 splitSpatial: splitSpatial)
       parallelFor(nChunks, conv1x1Chunk[T, ACT, ADD], addr task)
     else:
-      conv1x1Range[T, ACT, ADD](xp, wp, bp, outp, sp, N, IC, OC, HW, 0, OC,
+      conv1x1RangeDispatch[T, ACT, ADD](xp, wp, bp, outp, sp, N, IC, OC, HW, 0, OC,
                       0, fullTiles, true, lo, hi)
   else:
-    conv1x1Range[T, ACT, ADD](xp, wp, bp, outp, sp, N, IC, OC, HW, 0, OC,
+    conv1x1RangeDispatch[T, ACT, ADD](xp, wp, bp, outp, sp, N, IC, OC, HW, 0, OC,
                     0, HW div c1x1NR, true, lo, hi)
 
 proc gemv1x1Range[T; ACT: static int; ADD: static bool](xp, wp, bp, outp, sp: ptr UncheckedArray[T],
@@ -365,7 +397,7 @@ proc gemv1x1Kernel[T](xp, wp, bp, outp, sp: ptr UncheckedArray[T],
     of 2: launch(T, 2, false)
     else: launch(T, 0, false)
 
-when defined(posix) and not defined(tractNoConvBlas) and not defined(tractNoBlas):
+when not defined(tractNoConvBlas) and not defined(tractNoBlas):
   type SysConv1x1Job = object
     xp, wp, bp, outp, sp: ptr UncheckedArray[float32]
     N, IC, OC, HW: int
@@ -457,9 +489,9 @@ when defined(posix) and not defined(tractNoConvBlas) and not defined(tractNoBlas
                               N: N, IC: IC, OC: OC, HW: HW, lo: lo, hi: hi)
         let tok = sysblas.sysBlasBeginParallel()
         if canSplitCols:
-          parallelFor(nt, sysConv1x1SliceCols[A, D], addr j)
+          parallelFor(min(colBlocks, nt * 4), sysConv1x1SliceCols[A, D], addr j)
         else:
-          parallelFor(nt, sysConv1x1Slice[A, D], addr j)
+          parallelFor(min(rowBlocks, nt * 4), sysConv1x1Slice[A, D], addr j)
         sysblas.sysBlasEndParallel(tok)
         return true
       else:
@@ -492,7 +524,7 @@ proc conv1x1Kernel[T](xp, wp, bp, outp, sp: ptr UncheckedArray[T],
         amx1x1Dispatch(xp, wp, bp, outp, sp, N, IC, OC, HW, act, add, lo, hi)
         handled = true
   else:
-    when defined(posix) and not defined(tractNoConvBlas) and not defined(tractNoBlas):
+    when not defined(tractNoConvBlas) and not defined(tractNoBlas):
       when T is float32:
         handled = sysConv1x1Dispatch(xp, wp, bp, outp, sp, N, IC, OC, HW, act, add, lo, hi)
   if not handled:

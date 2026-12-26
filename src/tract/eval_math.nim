@@ -3,8 +3,7 @@ import std/math
 import errors, dtype, tensor, op, shapes, parallel
 when defined(macosx) and not defined(tractNoAmx):
   import amx
-when defined(posix):
-  import sysblas
+import sysblas, x86simd
 
 {.passC: "-ffp-contract=fast".}
 {.push boundChecks: off, overflowChecks: off, rangeChecks: off.}
@@ -1247,7 +1246,7 @@ type
     bias: ptr UncheckedArray[float32]
     act: uint8
 
-proc gemmTileFull(j: ptr PureGemmJob, aBase, bOff, n0, dBase: int) {.inline, gcsafe.} =
+template gemmTileFullBody(j: ptr PureGemmJob, aBase, bOff, n0, dBase: int) {.dirty.} =
   ## One 4x16 tile. Accumulators live on the stack so they cannot alias input
   ## pointers and the 16-wide inner loops vectorize to SIMD FMA instructions.
   let N = j.N
@@ -1312,8 +1311,8 @@ proc gemmTileFull(j: ptr PureGemmJob, aBase, bOff, n0, dBase: int) {.inline, gcs
       dp[d0 + 2*N + c] = alpha * c2[c] + sb[c]
       dp[d0 + 3*N + c] = alpha * c3[c] + sb[c]
 
-proc gemmTileEdge(j: ptr PureGemmJob, aBase, bOff, n0, dBase: int,
-                  validRows, validCols: int) {.gcsafe.} =
+template gemmTileEdgeBody(j: ptr PureGemmJob, aBase, bOff, n0, dBase: int,
+                  validRows, validCols: int) {.dirty.} =
   ## Handles partial tiles (row tails or column tails) without out-of-bounds
   ## loads or stores by staging inputs through stack buffers.
   let N = j.N
@@ -1349,7 +1348,7 @@ proc gemmTileEdge(j: ptr PureGemmJob, aBase, bOff, n0, dBase: int,
       if act == 3'u8: v = geluExactF32Val(v)
       dp[dRow + c] = v
 
-proc pureGemmBlockRange(j: ptr PureGemmJob, u0, u1: int) {.gcsafe.} =
+template pureGemmBlockRangeBody(j: ptr PureGemmJob, u0, u1: int) {.dirty.} =
   ## Units are ordered (batch, 256-col B panel, 4-row block) so consecutive units
   ## reuse one B panel from L2 cache across the M rows instead of re-streaming B.
   let rowBlocksPerPanel = (j.M + 3) div 4
@@ -1368,22 +1367,45 @@ proc pureGemmBlockRange(j: ptr PureGemmJob, u0, u1: int) {.gcsafe.} =
     var n0 = nStart
     while n0 < nEnd:
       if validRows == 4 and n0 + 16 <= nEnd:
-        gemmTileFull(j, aBase, bOff, n0, dBase)
+        gemmTileFullBody(j, aBase, bOff, n0, dBase)
       else:
-        gemmTileEdge(j, aBase, bOff, n0, dBase, validRows, min(16, nEnd - n0))
+        gemmTileEdgeBody(j, aBase, bOff, n0, dBase, validRows, min(16, nEnd - n0))
       n0 += 16
+
+proc pureGemmBlockRange(j: ptr PureGemmJob, u0, u1: int) {.gcsafe.} =
+  pureGemmBlockRangeBody(j, u0, u1)
+
+when x86simd.x86TargetSupported:
+  proc pureGemmBlockRangeAvx2(j: ptr PureGemmJob, u0, u1: int) {.
+      codegenDecl: "__attribute__((target(\"avx2,fma\"))) $# $#$#",
+      noinline, gcsafe.} =
+    pureGemmBlockRangeBody(j, u0, u1)
+
+  proc pureGemmBlockRangeAvx512(j: ptr PureGemmJob, u0, u1: int) {.
+      codegenDecl: "__attribute__((target(\"avx512f,fma\"))) $# $#$#",
+      noinline, gcsafe.} =
+    pureGemmBlockRangeBody(j, u0, u1)
+
+proc pureGemmBlockRangeDispatch(j: ptr PureGemmJob, u0, u1: int) {.gcsafe.} =
+  when x86simd.x86TargetSupported:
+    case x86simd.x86SimdLevel()
+    of 3: pureGemmBlockRangeAvx512(j, u0, u1)
+    of 2: pureGemmBlockRangeAvx2(j, u0, u1)
+    else: pureGemmBlockRange(j, u0, u1)
+  else:
+    pureGemmBlockRange(j, u0, u1)
 
 proc pureGemmChunk(arg: pointer, chunk, nChunks: int) {.nimcall, gcsafe.} =
   let j = cast[ptr PureGemmJob](arg)
   let u0 = (chunk * j.totalUnits) div nChunks
   let u1 = ((chunk + 1) * j.totalUnits) div nChunks
-  pureGemmBlockRange(j, u0, u1)
+  pureGemmBlockRangeDispatch(j, u0, u1)
 
 proc runPureGemmF32(j: var PureGemmJob, totalWork: int64) =
   if j.totalUnits > 1 and threadCount() > 1 and totalWork >= 131_072:
     parallelFor(min(j.totalUnits, threadCount() * 4), pureGemmChunk, addr j)
   else:
-    pureGemmBlockRange(addr j, 0, j.totalUnits)
+    pureGemmBlockRangeDispatch(addr j, 0, j.totalUnits)
 
 type PureGemvJob = object
   ap, bp, dp: ptr UncheckedArray[float32]
@@ -1518,7 +1540,7 @@ when defined(macosx) and not defined(tractNoAmx):
                          addr j.ap[j.aOffs[bi]], addr j.op[bi * j.oSize], true)
       bi += nChunks
 
-when defined(posix):
+when not defined(tractNoBlas):
   type SysBatchJob = object
     ap, bp, op: ptr UncheckedArray[float32]
     aOffs, bOffs: ptr UncheckedArray[int]
@@ -1653,7 +1675,7 @@ proc matMulAll[T](a, b, outp: Tensor, M, N, K: int, aWasVec, bWasVec: bool,
               amxSgemmRowMajor(M, N, K, addr ap[aOffsP[bi]], addr bp[bOffsP[bi]],
                                addr op32[bi * oSize], false, false, alpha)
           break mmBody
-      when defined(posix):
+      when not defined(tractNoBlas):
         if systemBlasAvailable():
           if (M == 1 or N == 1) and systemSgemvAvailable():
             if batchCount > 1 and nt > 1 and sysblas.sysBlasHasThreadControl() and perMatrixMacs >= 65_536:
@@ -1902,7 +1924,7 @@ proc evalGemm*(op: Op, inputs: openArray[Tensor]): Tensor =
         amxSgemmRowMajor(M, N, K, addr ap[bi * aMatElems], bp, addr dp[bi * M * N],
                          op.transA, op.transB, float32(alpha), 0.0'f32)
       computedByBlas = true
-    when defined(posix):
+    when not defined(tractNoBlas):
       if not computedByBlas and systemBlasAvailable():
         for bi in 0 ..< batchCount:
           sysblas.sysSgemmRowMajor(M, N, K, addr ap[bi * aMatElems], bp,

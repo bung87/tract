@@ -1,6 +1,8 @@
 ## Runtime auto-detected system BLAS (`cblas_sgemm`, `cblas_sgemv`) for row-major
-## float32 GEMM/GEMV. Resolves symbols via POSIX `dlopen`/`dlsym` once at module
-## startup so tract keeps zero compile-time external dependencies. Disable with
+## float32 GEMM/GEMV. Resolves symbols once at module startup via POSIX
+## `dlopen`/`dlsym` or Windows `LoadLibrary` (`std/dynlib`) so tract keeps zero
+## compile-time external dependencies. On Windows OpenBLAS (`libopenblas.dll` or
+## `openblas.dll`) is loaded when present on the DLL search path. Disable with
 ## `-d:tractNoBlas`. Generic `libblas.so*` is only accepted when backed by
 ## OpenBLAS so reference Netlib BLAS is never selected. For outer parallelFor
 ## regions use `sysBlasBeginParallel` / `sysBlasWorkerSingleThread` /
@@ -42,7 +44,15 @@ var
   gObSetThreads: ObSetThreadsProc = nil
   gObGetThreads: ObGetThreadsProc = nil
 
-when defined(posix) and not defined(tractNoBlas):
+when not defined(tractNoBlas):
+  when defined(windows):
+    import std/dynlib
+    proc tryOpenBlas(name: string): pointer =
+      result = loadLib(name)
+  else:
+    proc tryOpenBlas(name: string): pointer =
+      result = dlopen(name.cstring, 2.cint)
+
   block initSysBlas:
     # On macOS prefer Accelerate (hardware AMX kernels + thread-local BLASSetThreading)
     # ahead of any Homebrew OpenBLAS, whose global pthread pool oversubscribes our pool.
@@ -54,45 +64,54 @@ when defined(posix) and not defined(tractNoBlas):
         "/usr/local/opt/openblas/lib/libopenblas.0.dylib",
         "libopenblas.so.0", "libopenblas.so"
       ]
+    elif defined(windows):
+      const candidates = ["libopenblas.dll", "openblas.dll"]
     else:
       const candidates = [
         "libopenblas.so.0", "libopenblas.so",
-        "libopenblas64_.so.0",
         "libblas.so.3", "libblas.so"
       ]
+    when defined(windows):
+      template symAt(h: pointer, s: cstring): pointer =
+        symAddr(cast[LibHandle](h), s)
+    else:
+      template symAt(h: pointer, s: cstring): pointer =
+        dlsym(h, s)
     var handle: pointer = nil
     var kind = sbNone
     for name in candidates:
-      let h = dlopen(name.cstring, 2.cint)  # RTLD_NOW
+      let h = tryOpenBlas(name)
       if h == nil: continue
-      if dlsym(h, "cblas_sgemm") == nil: continue
-      var obSet = cast[pointer](dlsym(h, "openblas_set_num_threads"))
-      var obGet = cast[pointer](dlsym(h, "openblas_get_num_threads"))
-      if obSet == nil and "64" in name:
-        obSet = cast[pointer](dlsym(h, "openblas64_set_num_threads"))
-        obGet = cast[pointer](dlsym(h, "openblas64_get_num_threads"))
+      if symAt(h, "cblas_sgemm") == nil: continue
+      var obSet = cast[pointer](symAt(h, "openblas_set_num_threads"))
+      var obGet = cast[pointer](symAt(h, "openblas_get_num_threads"))
       if obSet != nil and obGet != nil:
         handle = h
         kind = sbOpenBlas
         gObSetThreads = cast[ObSetThreadsProc](obSet)
         gObGetThreads = cast[ObGetThreadsProc](obGet)
         break
-      if "libblas.so" in name:
-        # Generic libblas soname without OpenBLAS symbols is reference BLAS.
-        continue
-      handle = h
-      let setT = cast[BlasSetThreadingProc](dlsym(h, "BLASSetThreading"))
-      let getT = cast[BlasGetThreadingProc](dlsym(h, "BLASGetThreading"))
+      when not defined(windows):
+        if "libblas.so" in name:
+          # Generic libblas soname without OpenBLAS symbols is reference BLAS.
+          continue
+      let setT = cast[BlasSetThreadingProc](symAt(h, "BLASSetThreading"))
+      let getT = cast[BlasGetThreadingProc](symAt(h, "BLASGetThreading"))
       if setT != nil and getT != nil:
         kind = sbAccelerate
         gBlasSetThreading = setT
         gBlasGetThreading = getT
       else:
         kind = sbNone
+      handle = h
       break
     if handle != nil:
-      gSystemBlasPtr = dlsym(handle, "cblas_sgemm")
-      gSystemSgemvPtr = dlsym(handle, "cblas_sgemv")
+      when defined(windows):
+        gSystemBlasPtr = symAddr(cast[LibHandle](handle), "cblas_sgemm")
+        gSystemSgemvPtr = symAddr(cast[LibHandle](handle), "cblas_sgemv")
+      else:
+        gSystemBlasPtr = dlsym(handle, "cblas_sgemm")
+        gSystemSgemvPtr = dlsym(handle, "cblas_sgemv")
       gSysBlasKind = kind
 
 proc systemBlasAvailable*(): bool {.inline, gcsafe.} =

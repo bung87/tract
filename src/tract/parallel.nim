@@ -49,6 +49,7 @@ when compileOption("threads"):
     gPool {.global.}: PoolState
     gWorkers: seq[Thread[WorkerArg]]   # main-thread only, never touched by workers
     gInit {.global.}: bool
+    gSpinLimit {.global.}: int = SpinLimit
     gRequested {.global.}: int = 0   # 0 means auto-detect
     gCachedThreads {.global.}: int = 0
 
@@ -77,6 +78,64 @@ when compileOption("threads"):
         result = int(v)
       else:
         result = 0
+  elif defined(linux):
+    proc performanceCoreCount(): int = 0
+    {.emit: """
+#include <sched.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+static int tractLinuxAffinityCpus(void) {
+  uint64_t words[16];
+  memset(words, 0, sizeof(words));
+  if (sched_getaffinity(0, sizeof(words), words) == 0) {
+    int n = 0;
+    for (int i = 0; i < 16; i++) {
+      uint64_t w = words[i];
+      while (w) { w &= w - 1; n++; }
+    }
+    if (n > 0) return n;
+  }
+  return 0;
+}
+static int tractLinuxCgroupCpuQuota(void) {
+  FILE *f = fopen("/sys/fs/cgroup/cpu.max", "r");
+  if (f != NULL) {
+    char qbuf[32];
+    long period = 0;
+    if (fscanf(f, "%31s %ld", qbuf, &period) == 2 && period > 0 && strcmp(qbuf, "max") != 0) {
+      long quota = atol(qbuf);
+      fclose(f);
+      if (quota > 0) {
+        long c = (quota + period - 1) / period;
+        return (int)(c < 1 ? 1 : c);
+      }
+    } else {
+      fclose(f);
+    }
+  }
+  f = fopen("/sys/fs/cgroup/cpu/cpu.cfs_quota_us", "r");
+  if (f != NULL) {
+    long quota = 0, period = 100000;
+    if (fscanf(f, "%ld", &quota) == 1 && quota > 0) {
+      fclose(f);
+      f = fopen("/sys/fs/cgroup/cpu/cpu.cfs_period_us", "r");
+      if (f != NULL) {
+        long p = 0;
+        if (fscanf(f, "%ld", &p) == 1 && p > 0) period = p;
+        fclose(f);
+      }
+      long c = (quota + period - 1) / period;
+      return (int)(c < 1 ? 1 : c);
+    }
+    fclose(f);
+  }
+  return 0;
+}
+""".}
+    proc linuxAffinityCpus(): cint {.importc: "tractLinuxAffinityCpus", nodecl.}
+    proc linuxCgroupCpuQuota(): cint {.importc: "tractLinuxCgroupCpuQuota", nodecl.}
   else:
     proc performanceCoreCount(): int = 0
 
@@ -87,6 +146,13 @@ when compileOption("threads"):
       result = readEnvThreads()
       if result == 0:
         result = performanceCoreCount()
+      when defined(linux):
+        # Respect container cpusets and CPU bandwidth quotas rather than
+        # spawning host-wide hyperthread counts inside constrained cgroups.
+        let aff = int(linuxAffinityCpus())
+        let quota = int(linuxCgroupCpuQuota())
+        if aff > 0: result = if result > 0: min(result, aff) else: aff
+        if quota > 0: result = if result > 0: min(result, quota) else: quota
       if result == 0:
         result = countProcessors()
     result = max(1, result)
@@ -110,7 +176,7 @@ when compileOption("threads"):
       var spins = 0
       while (gPool.gate.load(moAcquire) shr GenShift) == seenGen:
         if gPool.shutdown.load(moRelaxed) != 0: return
-        if spins < SpinLimit:
+        if spins < gSpinLimit:
           cpuRelax()
           inc spins
         else:
@@ -186,6 +252,7 @@ when compileOption("threads"):
     gPool.nextChunk.store(0, moRelaxed)
     gPool.shutdown.store(0, moRelaxed)
     let nt = resolvedThreads()
+    if nt >= 32: gSpinLimit = 30_000
     gWorkers = newSeq[Thread[WorkerArg]](nt - 1)
     for i in 0..<nt - 1:
       createThread(gWorkers[i], workerMain, WorkerArg(id: i))
