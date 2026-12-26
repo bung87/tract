@@ -20,7 +20,8 @@ dependencies** — only the Nim standard library.
 
 ## Requirements
 
-- Nim >= 2.0 (tested with Nim 2.2.12, macOS arm64; portable to Linux)
+- Nim >= 2.0 (tested with Nim 2.2.12, macOS arm64; runs on Linux and Windows,
+  where OpenBLAS is loaded dynamically when present)
 - Nimble (for `nimble build` / `nimble test`)
 
 ## Install / use as a Nimble package
@@ -48,7 +49,7 @@ To use it from another project, add it as a dependency in your `.nimble` file
 (or run `nimble develop` inside a checkout):
 
 ```nim
-requires "tract >= 0.4.0"
+requires "tract >= 0.5.0"
 ```
 
 ## Quick start
@@ -179,23 +180,38 @@ little-endian bytes whose shape/dtype come from the model input fact or
 Global option `--threads N` selects the number of worker threads for any
 command (also configurable via the `TRACT_THREADS` environment variable or
 `setThreadCount` from Nim). By default the worker pool uses the performance
-cores on Apple Silicon (and all detected processors elsewhere).
+cores on Apple Silicon. On Linux the default also respects container cgroup
+CPU quotas (cgroup v2 `cpu.max` and v1 `cfs_quota_us`/`cfs_period_us`) and
+`sched_getaffinity` CPU masks; elsewhere it uses the detected processor count.
+Pools of 32+ threads use a shorter idle spin before sleeping to limit
+hyperthread-sibling contention.
 
 ### Performance
 
-`float32` `MatMul`/`Gemm` automatically use system BLAS `cblas_sgemm` on POSIX
-platforms when Accelerate/OpenBLAS is available at runtime (resolved via
-`dlopen`, no compile-time external dependency). On macOS Accelerate is
-preferred (hardware AMX kernels and thread-local `BLASSetThreading`); on other
-POSIX platforms OpenBLAS is preferred and generic `libblas.so*` is only
-accepted when OpenBLAS-backed, avoiding slow reference Netlib BLAS.
+`float32` `MatMul`/`Gemm` automatically use system BLAS `cblas_sgemm` when
+Accelerate/OpenBLAS is available at runtime (resolved via `dlopen` on POSIX or
+`LoadLibrary` on Windows, no compile-time external dependency). On macOS
+Accelerate is preferred (hardware AMX kernels and thread-local
+`BLASSetThreading`); on Linux OpenBLAS (`libopenblas.so.0` / `libopenblas.so`)
+is preferred and generic `libblas.so*` is only accepted when OpenBLAS-backed,
+avoiding slow reference Netlib BLAS. On Windows OpenBLAS is loaded from
+`libopenblas.dll` or `openblas.dll` on the DLL search path when present (with
+`openblas_set_num_threads` thread control for outer worker bands). 64-bit
+integer OpenBLAS builds (`libopenblas64_`) are not loaded by the 32-bit CBLAS
+interface.
 `OPENBLAS_NUM_THREADS` controls OpenBLAS thread count (Accelerate uses its own
 policy or `BLASSetThreading`). Batched BLAS MatMul runs on our worker pool with
 single-threaded BLAS per worker (restoring the previous policy on the main
 thread afterwards). Vector MatMul (`M=1` or `N=1`) uses `cblas_sgemv` (or a
 parallel pure-Nim GEMV without BLAS). Without BLAS, `MatMul`/`Gemm` fall back
 to parallel, cache-panel-blocked 4x16 SIMD FMA tiles with fused bias/GELU
-epilogue. `-d:tractNoBlas` disables runtime BLAS (including BLAS conv paths);
+epilogue. On x86 (gcc/clang) pure-Nim `MatMul`/`Gemm` and 1x1/im2col conv 4x16
+kernels also build runtime-dispatched AVX2+FMA and AVX-512F+FMA variants
+selected via `__builtin_cpu_supports`, so binaries stay portable to baseline
+x86-64 CPUs (`-d:tractNoAvx2` disables these wider variants; MSVC builds use
+the baseline kernels). Non-AMX `sysConv*` BLAS paths apply on Linux, Windows
+and POSIX hosts when `systemBlasAvailable()` and thread control allow it.
+`-d:tractNoBlas` disables runtime BLAS (including BLAS conv paths);
 `-d:tractNoAmx` skips the macOS AMX specialization to exercise the BLAS (or,
 combined with `-d:tractNoBlas`, pure-Nim) fallback paths; `-d:tractNoConvBlas`
 disables only the non-AMX BLAS convolution path.
@@ -221,7 +237,7 @@ The CPU runtime is tuned for convolution-heavy vision models (build with
 - Outside the AMX conv path, float32 conv 1x1 / im2col GEMMs use runtime BLAS
   when available: on macOS for main-thread single-threaded BLAS slices (small
   and medium convs or `--threads 1`), keeping our parallel 4x16 kernel for
-  large multi-core convs; on other POSIX hosts parallel outer bands with
+  large multi-core convs; on other POSIX or Windows hosts parallel outer bands with
   single-threaded OpenBLAS workers are used when thread control is available.
   Pass `-d:tractNoConvBlas` to use the pure-Nim conv kernels instead.
 - 1x1 convolutions on 1x1 feature maps (fully-connected / classifier heads)

@@ -2,6 +2,50 @@
 
 ## Unreleased
 
+## 0.5.0 - 2026-12-26
+
+- Cross-platform runtime BLAS improvements (Linux servers and Windows):
+  - Windows now auto-loads OpenBLAS (`libopenblas.dll` or `openblas.dll`) at
+    runtime via `LoadLibrary` (`std/dynlib`) when present on the DLL search
+    path, keeping zero compile-time external dependencies. `MatMul`/`Gemm`,
+    `cblas_sgemv` and BLAS 1x1/im2col convolution paths (previously gated to
+    POSIX) are now enabled on Windows whenever `systemBlasAvailable()` and
+    thread control allow it. `-d:tractNoBlas` still disables all BLAS use.
+  - Removed the broken `libopenblas64_.so.0` candidate from Linux BLAS
+    discovery: 64-bit integer OpenBLAS builds use different symbol names and
+    a 64-bit integer CBLAS ABI, incompatible with the 32-bit `cint` interface.
+- Performance: runtime-dispatched AVX2+FMA and AVX-512F+FMA pure-Nim kernels on
+  x86 (new `src/tract/x86simd.nim`):
+  - GCC/clang per-function `target("avx2,fma")` and `target("avx512f,fma")`
+    variants of the pure-Nim 4x16 `MatMul`/`Gemm` GEMM blocks and 1x1/im2col
+    4x16 conv ranges are selected at runtime via `__builtin_cpu_supports`
+    (`avx2`/`avx512f` + `fma`). Binaries stay portable to baseline SSE2-only
+    x86-64 CPUs without needing global `-march=native`.
+  - Previously default x86-64 builds compiled the SIMD kernels to 128-bit SSE2
+    `mulps`/`addps` with no FMA. Disassembly of cross-compiled Windows builds
+    confirms baseline procs contain 0 AVX/FMA instructions while AVX2 GEMM
+    blocks contain 174 `vfmadd` (451 `ymm`) and AVX-512 blocks 130 `vfmadd`
+    (196 `zmm`). Applies on Linux (no-OpenBLAS fallback) and Windows alike.
+  - Compile with `-d:tractNoAvx2` to disable AVX2/AVX-512 dispatch (MSVC builds
+    fall back to baseline kernels automatically).
+- Linux worker pool scheduling and thread defaults (`src/tract/parallel.nim`):
+  - Default thread count on Linux now respects `sched_getaffinity` CPU masks
+    and cgroup CPU bandwidth quotas (cgroup v2 `cpu.max`, cgroup v1
+    `cfs_quota_us`/`cfs_period_us`), preventing huge thread counts and CFS
+    throttling stalls when running in CPU-limited Docker/Kubernetes containers
+    on many-core hosts. `--threads`, `TRACT_THREADS` and `setThreadCount`
+    overrides are unchanged.
+  - Pools of 32+ threads use a shorter idle spin (`30_000` vs `300_000`
+    iterations) before sleeping on condition variables to reduce SMT
+    hyperthread-sibling contention.
+  - System BLAS 1x1 conv outer-parallel bands use finer-grained chunks
+    (up to `nt * 4`) for better load balancing on hybrid P/E-core CPUs.
+- CI: added a `windows-latest` GitHub Actions job running `nimble build`,
+  `nimble test` (under bash) and CLI smoke tests alongside Ubuntu and macOS.
+- Verification: native macOS arm64 test suites pass (default AMX and pure-Nim
+  `-d:tractNoAmx -d:tractNoBlas` paths); all 6 test files and the CLI cross-compile
+  cleanly for Windows amd64 with MinGW GCC.
+
 ## 0.4.0 - 2026-12-26
 
 - Performance: faster vectorized float32 activations in `src/tract/eval_math.nim`:
