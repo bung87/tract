@@ -40,39 +40,54 @@ proc unknownKey(uid: int): string = "\x01?" & $uid
 
 proc isConst*(d: Dim): bool = d.kind == dkConst
 
-proc collectSymbols*(d: Dim, acc: var seq[string]) =
+proc collectSymbolsImpl(d: Dim, acc: var seq[string], seen: var Table[uint, bool]) =
+  if d.isNil: return
+  let key = cast[uint](cast[pointer](d))
+  if key in seen: return
+  seen[key] = true
   case d.kind
   of dkConst: discard
   of dkSym:
     if d.name notin acc: acc.add d.name
   of dkUnknown: discard
   of dkAdd, dkMul, dkDiv, dkSub, dkMax, dkMin:
-    collectSymbols(d.a, acc)
-    collectSymbols(d.b, acc)
+    collectSymbolsImpl(d.a, acc, seen)
+    collectSymbolsImpl(d.b, acc, seen)
+
+proc collectSymbols*(d: Dim, acc: var seq[string]) =
+  var seen = initTable[uint, bool]()
+  collectSymbolsImpl(d, acc, seen)
 
 proc symbols*(d: Dim): seq[string] =
   collectSymbols(d, result)
 
-proc `==`*(a, b: Dim): bool =
+proc dimEqImpl(a, b: Dim, memo: var Table[(uint, uint), bool]): bool =
   if a.isNil or b.isNil:
     return a.isNil and b.isNil
-  if a.kind != b.kind: return false
+  let key = (cast[uint](cast[pointer](a)), cast[uint](cast[pointer](b)))
+  if key in memo: return memo[key]
+  if key[0] == key[1]:
+    memo[key] = true
+    return true
+  if a.kind != b.kind:
+    memo[key] = false
+    return false
   case a.kind
-  of dkConst: a.value == b.value
-  of dkSym: a.name == b.name
-  of dkUnknown: a.uid == b.uid
+  of dkConst: result = a.value == b.value
+  of dkSym: result = a.name == b.name
+  of dkUnknown: result = a.uid == b.uid
   of dkAdd, dkMul, dkDiv, dkSub, dkMax, dkMin:
-    a.a == b.a and a.b == b.b
+    result = dimEqImpl(a.a, b.a, memo) and dimEqImpl(a.b, b.b, memo)
+  memo[key] = result
+
+proc `==`*(a, b: Dim): bool =
+  var memo = initTable[(uint, uint), bool]()
+  result = dimEqImpl(a, b, memo)
 
 proc sameDim(a, b: Dim): bool =
   ## Structural equality without nil handling (internal helper).
-  if a.kind != b.kind: return false
-  case a.kind
-  of dkConst: a.value == b.value
-  of dkSym: a.name == b.name
-  of dkUnknown: a.uid == b.uid
-  of dkAdd, dkMul, dkDiv, dkSub, dkMax, dkMin:
-    sameDim(a.a, b.a) and sameDim(a.b, b.b)
+  var memo = initTable[(uint, uint), bool]()
+  result = dimEqImpl(a, b, memo)
 
 template isConstZero(d: Dim): bool = d.kind == dkConst and d.value == 0
 
@@ -154,41 +169,59 @@ proc toInt64*(d: Dim, what = "dimension"): int64 =
 proc toInt*(d: Dim, what = "dimension"): int =
   int(toInt64(d, what))
 
-proc evalDim*(d: Dim, env: SymbolValues): int64 =
+proc evalDimImpl(d: Dim, env: SymbolValues, memo: var Table[uint, int64]): int64 =
+  if d.isNil:
+    tractError("nil dimension in evalDim")
+  let ptrKey = cast[uint](cast[pointer](d))
+  if ptrKey in memo: return memo[ptrKey]
   case d.kind
-  of dkConst: d.value
+  of dkConst: result = d.value
   of dkSym:
-    if d.name in env: env[d.name]
+    if d.name in env: result = env[d.name]
     else: tractError("unbound symbol " & d.name & " in dimension " & $d)
   of dkUnknown:
     let key = unknownKey(d.uid)
-    if key in env: env[key]
+    if key in env: result = env[key]
     else: tractError("unbound unknown dimension in " & $d)
-  of dkAdd: evalDim(d.a, env) + evalDim(d.b, env)
-  of dkSub: evalDim(d.a, env) - evalDim(d.b, env)
-  of dkMul: evalDim(d.a, env) * evalDim(d.b, env)
+  of dkAdd: result = evalDimImpl(d.a, env, memo) + evalDimImpl(d.b, env, memo)
+  of dkSub: result = evalDimImpl(d.a, env, memo) - evalDimImpl(d.b, env, memo)
+  of dkMul: result = evalDimImpl(d.a, env, memo) * evalDimImpl(d.b, env, memo)
   of dkDiv:
-    let b = evalDim(d.b, env)
+    let b = evalDimImpl(d.b, env, memo)
     if b == 0: tractError("division by zero while evaluating " & $d)
-    floorDiv(evalDim(d.a, env), b)
-  of dkMax: max(evalDim(d.a, env), evalDim(d.b, env))
-  of dkMin: min(evalDim(d.a, env), evalDim(d.b, env))
+    result = floorDiv(evalDimImpl(d.a, env, memo), b)
+  of dkMax: result = max(evalDimImpl(d.a, env, memo), evalDimImpl(d.b, env, memo))
+  of dkMin: result = min(evalDimImpl(d.a, env, memo), evalDimImpl(d.b, env, memo))
+  memo[ptrKey] = result
+
+proc evalDim*(d: Dim, env: SymbolValues): int64 =
+  var memo = initTable[uint, int64]()
+  result = evalDimImpl(d, env, memo)
 
 proc bindUnknown*(env: var SymbolValues, uid: int, value: int64) =
   env[unknownKey(uid)] = value
 
-proc `$`*(d: Dim): string =
+proc formatDim(d: Dim, budget: var int): string =
+  ## Bounded traversal: shared Dim DAGs would otherwise expand exponentially
+  ## into a string of size 2^depth on every stringification.
   if d.isNil: return "?"
+  if budget <= 0: return ".."
+  dec budget
   case d.kind
   of dkConst: $d.value
-  of dkSym: d.name
+  of dkSym:
+    if d.name.len > 80: d.name[0 ..< 80] & ".." else: d.name
   of dkUnknown: "?"
-  of dkAdd: "(" & $d.a & "+" & $d.b & ")"
-  of dkSub: "(" & $d.a & "-" & $d.b & ")"
-  of dkMul: "(" & $d.a & "*" & $d.b & ")"
-  of dkDiv: "(" & $d.a & "/" & $d.b & ")"
-  of dkMax: "max(" & $d.a & "," & $d.b & ")"
-  of dkMin: "min(" & $d.a & "," & $d.b & ")"
+  of dkAdd: "(" & formatDim(d.a, budget) & "+" & formatDim(d.b, budget) & ")"
+  of dkSub: "(" & formatDim(d.a, budget) & "-" & formatDim(d.b, budget) & ")"
+  of dkMul: "(" & formatDim(d.a, budget) & "*" & formatDim(d.b, budget) & ")"
+  of dkDiv: "(" & formatDim(d.a, budget) & "/" & formatDim(d.b, budget) & ")"
+  of dkMax: "max(" & formatDim(d.a, budget) & "," & formatDim(d.b, budget) & ")"
+  of dkMin: "min(" & formatDim(d.a, budget) & "," & formatDim(d.b, budget) & ")"
+
+proc `$`*(d: Dim): string =
+  var budget = 512
+  result = formatDim(d, budget)
 
 proc parseDimToken*(tok: string): Dim =
   ## Parses a single dimension token from a fact spec or shape spec.

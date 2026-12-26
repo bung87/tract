@@ -8,7 +8,3 @@ proc tractError*(msg: string) {.noreturn.} =
 template check*(cond: untyped, msg: untyped) =
   if not (cond):
     tractError(msg)
-
-proc check*(cond: bool, msg: string) =
-  if not cond:
-    tractError(msg)

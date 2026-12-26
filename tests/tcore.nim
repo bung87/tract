@@ -241,4 +241,25 @@ when compileOption("threads"):
     stdos.sleep(2)
   setThreadCount(prevThreads)
 
+# --- Dim DAG recursion & lazy check regression -------------------------------
+block:
+  var checkMsgEvals = 0
+  proc makeCheckMsg(): string =
+    inc checkMsgEvals
+    result = "unused message"
+  check(true, makeCheckMsg())
+  doAssert checkMsgEvals == 0
+
+  proc buildSharedDim(): Dim =
+    var d = dimSym("T")
+    for i in 0 ..< 40:
+      let a = d + dimConst(i + 1)
+      d = a + d
+    result = d
+  let d1 = buildSharedDim()
+  let d2 = buildSharedDim()
+  doAssert ($d1).len < 10000
+  doAssert d1 == d2
+  doAssert d1.symbols == @["T"]
+
 echo "core tests passed"
