@@ -360,4 +360,131 @@ checkGraph(makeSharedSkipLN, @[randTensor([3, 24], 81), randTensor([3, 24], 82)]
            "SkipLayerNorm shared residual", 1e-5, sharedSkipKept)
 
 
+# --- SiLU (Sigmoid * x) fusion -----------------------------------------------
+
+proc makeSiluClean(xShape: openArray[int], swapped = false,
+                   otherOperand = false, sharedSig = false): Model =
+  result = newModel()
+  let x = result.addInput("x", factOfTensor(randTensor(xShape, 91)))
+  let y = result.addInput("y", factOfTensor(randTensor(xShape, 92)))
+  let sig = result.addNode(newOp(okSigmoid), [x], name = "sig")
+  let rhs = if otherOperand: y else: x
+  let m = result.addNode(newOp(okMul),
+    (if swapped: [sig, rhs] else: [rhs, sig]), name = "mul")
+  result.addOutput(m, "out")
+  if sharedSig:
+    result.addOutput(sig, "sig_out")
+
+proc oneSiluOnly(m: Model) =
+  doAssert countKind(m, okSilu) == 1, "expected 1 Silu node"
+  doAssert countKind(m, okSigmoid) == 0 and countKind(m, okMul) == 0
+
+checkGraph(proc(): Model = makeSiluClean([2, 19, 16]), @[randTensor([2, 19, 16], 91), randTensor([2, 19, 16], 92)],
+           "SiLU pattern", 1e-5, oneSiluOnly)
+checkGraph(proc(): Model = makeSiluClean([2, 19, 16], swapped = true), @[randTensor([2, 19, 16], 91), randTensor([2, 19, 16], 92)],
+           "SiLU pattern swapped Mul", 1e-5, oneSiluOnly)
+
+proc noSiluKept(m: Model) =
+  doAssert countKind(m, okSilu) == 0 and countKind(m, okMul) == 1 and countKind(m, okSigmoid) == 1
+checkGraph(proc(): Model = makeSiluClean([2, 16], otherOperand = true), @[randTensor([2, 16], 91), randTensor([2, 16], 92)],
+           "SiLU different operand skip", 1e-5, noSiluKept)
+
+proc sharedSiluKept(m: Model) =
+  doAssert countKind(m, okSilu) == 1 and countKind(m, okSigmoid) == 1 and countKind(m, okMul) == 0
+checkGraph(proc(): Model = makeSiluClean([2, 16], sharedSig = true), @[randTensor([2, 16], 91), randTensor([2, 16], 92)],
+           "SiLU shared Sigmoid", 1e-5, sharedSiluKept)
+
+# --- Scalar scale folding into MatMul/Gemm ------------------------------------
+
+proc makeScaledMM(aShape, bShape: openArray[int], scaleVal = 0.125'f32,
+                  scaleLeft = false, vecScale = false, sharedMM = false,
+                  withBias = false): Model =
+  result = newModel()
+  let x = result.addInput("x", factOfTensor(randTensor(aShape, 101)))
+  let w = result.addConst(randTensor(bShape, 102), "w")
+  let mm = result.addNode(newOp(okMatMul), [x, w], name = "mm")
+  let sT = if vecScale: randTensor([bShape[^1]], 103) else: scalar(scaleVal)
+  let s = result.addConst(sT, "s")
+  let mulN = result.addNode(newOp(okMul),
+    (if scaleLeft: [s, mm] else: [mm, s]), name = "scale")
+  if withBias:
+    let b = result.addConst(randTensor([bShape[^1]], 104), "b")
+    let addN = result.addNode(newOp(okAdd), [mulN, b], name = "bias")
+    result.addOutput(addN, "out")
+  else:
+    result.addOutput(mulN, "out")
+  if sharedMM:
+    result.addOutput(mm, "mm_out")
+
+proc makeMMScaleP(m: Model) =
+  doAssert countKind(m, okMatMul) == 1 and countKind(m, okMul) == 0
+  for n in m.nodes:
+    if n.op.kind == okMatMul: doAssert abs(n.op.alpha - 0.125'f32) < 1e-7
+
+checkGraph(proc(): Model = makeScaledMM([2, 8, 16], [16, 32]), @[randTensor([2, 8, 16], 101)],
+           "MatMul scalar scale batched", 1e-4, makeMMScaleP)
+checkGraph(proc(): Model = makeScaledMM([2, 8, 16], [16, 32], scaleLeft = true), @[randTensor([2, 8, 16], 101)],
+           "MatMul scalar scale left const", 1e-4, makeMMScaleP)
+
+proc oneGemmScaled(m: Model) =
+  doAssert countKind(m, okGemm) == 1 and countKind(m, okMatMul) == 0 and
+           countKind(m, okMul) == 0 and countKind(m, okAdd) == 0
+  for n in m.nodes:
+    if n.op.kind == okGemm: doAssert abs(n.op.alpha - 0.125'f32) < 1e-6
+
+checkGraph(proc(): Model = makeScaledMM([8, 16], [16, 32], withBias = true), @[randTensor([8, 16], 101)],
+           "MatMul scale + bias folds to scaled Gemm", 1e-4, oneGemmScaled)
+
+proc noMatMulScaleFold(m: Model) =
+  doAssert countKind(m, okMul) == 1 and countKind(m, okMatMul) == 1
+checkGraph(proc(): Model = makeScaledMM([4, 16], [16, 1]), @[randTensor([4, 16], 101)],
+           "MatMul N==1 vector scale", 1e-5, proc(m: Model) =
+             doAssert countKind(m, okMatMul) == 1 and countKind(m, okMul) == 0)
+checkGraph(proc(): Model = makeScaledMM([8, 16], [16, 32], vecScale = true), @[randTensor([8, 16], 101)],
+           "MatMul vector scale skip", 1e-4, noMatMulScaleFold)
+checkGraph(proc(): Model = makeScaledMM([8, 16], [16, 32], sharedMM = true), @[randTensor([8, 16], 101)],
+           "MatMul shared producer scale skip", 1e-4, noMatMulScaleFold)
+
+proc makeScaledGemm(): Model =
+  result = newModel()
+  let x = result.addInput("x", factOfTensor(randTensor([8, 16], 105)))
+  let w = result.addConst(randTensor([16, 32], 106))
+  let b = result.addConst(randTensor([32], 107))
+  let g = result.addNode(newOp(okGemm), [x, w, b])
+  result.nodes[g.node].op.alpha = 1.0'f32
+  result.nodes[g.node].op.beta = 1.0'f32
+  let s = result.addConst(scalar(0.25'f32))
+  let mulN = result.addNode(newOp(okMul), [g, s])
+  result.addOutput(mulN)
+
+proc gemmScaledKept(m: Model) =
+  doAssert countKind(m, okGemm) == 1 and countKind(m, okMul) == 0
+  for n in m.nodes:
+    if n.op.kind == okGemm:
+      doAssert abs(n.op.alpha - 0.25'f32) < 1e-6 and abs(n.op.beta - 0.25'f32) < 1e-6
+
+checkGraph(makeScaledGemm, @[randTensor([8, 16], 105)],
+           "Gemm scalar scale folds alpha and beta", 1e-4, gemmScaledKept)
+
+# Nonlinear Gemm epilogue must NOT absorb an outer scale into alpha/beta.
+proc makeGeluGemmScale(): Model =
+  result = newModel()
+  let x = result.addInput("x", factOfTensor(randTensor([8, 16], 105)))
+  let w = result.addConst(randTensor([16, 32], 106))
+  let g = result.addNode(newOp(okGemm), [x, w])
+  result.nodes[g.node].op.alpha = 1.0'f32
+  result.nodes[g.node].op.beta = 1.0'f32
+  let gel = result.addNode(newOp(okGelu), [g])
+  let s = result.addConst(scalar(0.25'f32))
+  let mulN = result.addNode(newOp(okMul), [gel, s])
+  result.addOutput(mulN)
+
+proc geluEpilogueNotScaled(m: Model) =
+  doAssert countKind(m, okGemm) == 1 and countKind(m, okMul) == 1
+  for n in m.nodes:
+    if n.op.kind == okGemm:
+      doAssert n.op.fusedAct == 3'u8 and abs(n.op.alpha - 1.0'f32) < 1e-6
+checkGraph(makeGeluGemmScale, @[randTensor([8, 16], 105)],
+           "Gemm+GELU outer scale not folded into alpha", 1e-5, geluEpilogueNotScaled)
+
 echo "fusion tests passed"

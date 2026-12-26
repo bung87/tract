@@ -4,6 +4,8 @@
 ##  * BatchNormalization folding into the preceding Conv
 ##  * Conv activation / residual epilogue fusion
 ##  * MatMul + bias Add fusion into Gemm
+##  * scalar scale folding into MatMul/Gemm alpha (and Gemm beta)
+##  * SiLU (Sigmoid * x) pattern recognition
 ##  * exact GELU (erf) subgraph recognition
 ##  * Gemm + exact GELU epilogue fusion (BiasGelu when bias present)
 ##  * residual Add + LayerNormalization fusion (SkipLayerNorm)
@@ -435,7 +437,7 @@ proc fuseMatMulBias(m: Model): bool =
     if not fOut.dims[^1].isConst or int(fOut.dims[^1].value) != bShape[1]: continue
     if not broadcastFitsDims(fBias.concreteShape, fOut.dims): continue
     let gOp = newOp(okGemm, n.name)
-    gOp.alpha = 1.0'f32
+    gOp.alpha = p.op.alpha
     gOp.beta = 1.0'f32
     n.op = gOp
     n.inputs = @[p.inputs[0], p.inputs[1], biasEdge]
@@ -612,6 +614,69 @@ proc fuseSkipLayerNorm(m: Model): bool =
     n.facts = @[]
     result = true
 
+proc fuseSilu(m: Model): bool =
+  ## Rewrites `Mul(Sigmoid(x), x)` (either operand order) into `okSilu` on the
+  ## Mul node. A shared Sigmoid node is left intact for its other consumers.
+  for i in 0 ..< m.nodes.len:
+    let n = m.nodes[i]
+    if n.op.kind != okMul or n.nOutputs != 1 or n.inputs.len != 2: continue
+    if n.facts.len != 1 or n.facts[0].dtype notin {dtF32, dtF64}: continue
+    for k in 0 ..< 2:
+      let xEdge = n.inputs[k]
+      let sigEdge = n.inputs[1 - k]
+      if xEdge.node < 0 or xEdge.node >= m.nodes.len: continue
+      if sigEdge.node < 0 or sigEdge.node >= m.nodes.len or sigEdge.slot != 0: continue
+      let sigN = m.nodes[sigEdge.node]
+      if sigN.op.kind != okSigmoid or sigN.nOutputs != 1 or sigN.inputs.len != 1: continue
+      if not sameEdge(sigN.inputs[0], xEdge): continue
+      if not edgeFactOk(m, xEdge) or
+         m.nodes[xEdge.node].facts[xEdge.slot].dtype != n.facts[0].dtype: continue
+      n.op = newOp(okSilu, n.name)
+      n.inputs = @[xEdge]
+      n.facts = @[]
+      result = true
+      break
+
+proc fuseMatMulGemmScale(m: Model): bool =
+  ## Folds `Mul(MatMul(A, B), s)` into MatMul `alpha` and `Mul(Gemm(...), s)` into
+  ## Gemm `alpha` and `beta` (when the Gemm has no fused activation epilogue), so
+  ## scalar scaling (e.g. attention 1/sqrt(d) before Softmax) runs inside GEMM
+  ## without a separate full-tensor Mul pass. Only applied when the producer
+  ## output feeds only this Mul, and `s` is a nonzero f32 constant.
+  let (uses, _) = liveUseCounts(m)
+  for i in 0 ..< m.nodes.len:
+    let n = m.nodes[i]
+    if n.op.kind != okMul or n.nOutputs != 1 or n.inputs.len != 2: continue
+    if n.facts.len != 1 or n.facts[0].dtype != dtF32: continue
+    var prodEdge = absentEdge()
+    var scale: float64 = 1.0
+    for k in 0 ..< 2:
+      if scalarConstVal(m, n.inputs[k], scale) and scale != 0.0:
+        let se = n.inputs[1 - k]
+        if se.node >= 0 and se.node < m.nodes.len and
+           m.nodes[se.node].op.kind != okConst and se.slot == 0:
+          prodEdge = se
+    if prodEdge.node < 0: continue
+    if uses.getOrDefault((prodEdge.node, prodEdge.slot), 0) != 1: continue
+    let p = m.nodes[prodEdge.node]
+    if p.nOutputs != 1 or p.facts.len < 1 or p.facts[0].dtype != dtF32: continue
+    if p.facts[0].dims != n.facts[0].dims: continue
+    if p.op.kind == okMatMul and p.inputs.len == 2:
+      var pop = cloneOp(p.op)
+      pop.alpha = p.op.alpha * float32(scale)
+      n.op = pop
+      n.inputs = p.inputs
+      n.facts = @[]
+      result = true
+    elif p.op.kind == okGemm and p.op.fusedAct == 0 and p.inputs.len >= 2:
+      var gop = cloneOp(p.op)
+      gop.alpha = p.op.alpha * float32(scale)
+      gop.beta = p.op.beta * float32(scale)
+      n.op = gop
+      n.inputs = p.inputs
+      n.facts = @[]
+      result = true
+
 proc optimizeModel*(m: Model): Model =
   ## Run all optimization passes to a fixed point. The input model is not
   ## modified structurally (nodes/ops are replaced on fresh lists).
@@ -632,6 +697,12 @@ proc optimizeModel*(m: Model): Model =
     if fuseActivations(result):
       continue
     if fuseMatMulBias(result):
+      inferModelFacts(result)
+      continue
+    if fuseMatMulGemmScale(result):
+      inferModelFacts(result)
+      continue
+    if fuseSilu(result):
       inferModelFacts(result)
       continue
     if fuseExactGelu(result):

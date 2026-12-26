@@ -211,6 +211,15 @@ proc unaryFloatRange[T: SomeFloat](kind: OpKind,
       for i in i0..<i1:
         dp[i] = tanhF32Fast(ap[i])
       return
+    if kind == okSilu:
+      for i in i0..<i1:
+        let x = ap[i]
+        dp[i] = x / (1.0'f32 + expF32Fast(-x))
+      return
+    if kind == okSigmoid:
+      for i in i0..<i1:
+        dp[i] = 1.0'f32 / (1.0'f32 + expF32Fast(-ap[i]))
+      return
   for i in i0..<i1:
     let x = float64(ap[i])
     var z: float64
@@ -1303,6 +1312,7 @@ when defined(macosx) and not defined(tractNoAmx):
     ap, bp, op: ptr UncheckedArray[float32]
     aOffs, bOffs: ptr UncheckedArray[int]
     M, N, K, oSize, batchCount: int
+    alpha: float32
 
   proc amxBatchGemmChunk(arg: pointer, chunk, nChunks: int) {.nimcall, gcsafe.} =
     let j = cast[ptr AmxBatchJob](arg)
@@ -1312,7 +1322,8 @@ when defined(macosx) and not defined(tractNoAmx):
     var bi = chunk
     while bi < j.batchCount:
       amxSgemmRowMajor(j.M, j.N, j.K, addr j.ap[j.aOffs[bi]],
-                       addr j.bp[j.bOffs[bi]], addr j.op[bi * j.oSize])
+                       addr j.bp[j.bOffs[bi]], addr j.op[bi * j.oSize],
+                       false, false, j.alpha)
       bi += nChunks
 
   proc amxBatchGemvChunk(arg: pointer, chunk, nChunks: int) {.nimcall, gcsafe.} =
@@ -1335,6 +1346,7 @@ when defined(posix):
     ap, bp, op: ptr UncheckedArray[float32]
     aOffs, bOffs: ptr UncheckedArray[int]
     M, N, K, oSize, batchCount: int
+    alpha: float32
 
   proc sysBatchGemmChunk(arg: pointer, chunk, nChunks: int) {.nimcall, gcsafe.} =
     let j = cast[ptr SysBatchJob](arg)
@@ -1342,7 +1354,8 @@ when defined(posix):
     var bi = chunk
     while bi < j.batchCount:
       sysblas.sysSgemmRowMajor(j.M, j.N, j.K, addr j.ap[j.aOffs[bi]],
-                               addr j.bp[j.bOffs[bi]], addr j.op[bi * j.oSize])
+                               addr j.bp[j.bOffs[bi]], addr j.op[bi * j.oSize],
+                               false, false, j.alpha)
       bi += nChunks
 
   proc sysBatchGemvChunk(arg: pointer, chunk, nChunks: int) {.nimcall, gcsafe.} =
@@ -1358,7 +1371,8 @@ when defined(posix):
                                  addr j.ap[j.aOffs[bi]], addr j.op[bi * j.oSize], true)
       bi += nChunks
 
-proc matMulAll[T](a, b, outp: Tensor, M, N, K: int, aWasVec, bWasVec: bool) =
+proc matMulAll[T](a, b, outp: Tensor, M, N, K: int, aWasVec, bWasVec: bool,
+                  alpha: float32 = 1.0'f32) =
   let aDims = a.shape
   let bDims = b.shape
   var aBatchShape: seq[int]
@@ -1430,90 +1444,97 @@ proc matMulAll[T](a, b, outp: Tensor, M, N, K: int, aWasVec, bWasVec: bool) =
     let ap = cast[ptr UncheckedArray[float32]](addr a.data[0])
     let bp = cast[ptr UncheckedArray[float32]](addr b.data[0])
     let op32 = cast[ptr UncheckedArray[float32]](addr outp.data[0])
-    when defined(macosx) and not defined(tractNoAmx):
-      block amxPath:
-        if M == 1 or N == 1:
-          if batchCount > 1 and amxAvailable() and nt > 1 and perMatrixMacs >= 65_536:
+    block mmBody:
+      when defined(macosx) and not defined(tractNoAmx):
+        block amxPath:
+          if M == 1 or N == 1:
+            if batchCount > 1 and amxAvailable() and nt > 1 and perMatrixMacs >= 65_536:
+              var job = AmxBatchJob(ap: ap, bp: bp, op: op32,
+                                    aOffs: aOffsP,
+                                    bOffs: bOffsP,
+                                    M: M, N: N, K: K, oSize: oSize, batchCount: batchCount,
+                                    alpha: 1.0'f32)
+              parallelFor(batchChunks, amxBatchGemvChunk, addr job)
+            else:
+              for bi in 0 ..< batchCount:
+                if N == 1:
+                  amxSgemvRowMajor(M, K, addr ap[aOffsP[bi]], addr bp[bOffsP[bi]],
+                                   addr op32[bi * oSize], false)
+                else:
+                  amxSgemvRowMajor(K, N, addr bp[bOffsP[bi]], addr ap[aOffsP[bi]],
+                                   addr op32[bi * oSize], true)
+            break amxPath
+          if batchCount > 1 and amxAvailable() and nt > 1 and perMatrixMacs >= 131_072:
             var job = AmxBatchJob(ap: ap, bp: bp, op: op32,
                                   aOffs: aOffsP,
                                   bOffs: bOffsP,
-                                  M: M, N: N, K: K, oSize: oSize, batchCount: batchCount)
-            parallelFor(batchChunks, amxBatchGemvChunk, addr job)
+                                  M: M, N: N, K: K, oSize: oSize, batchCount: batchCount,
+                                  alpha: alpha)
+            parallelFor(batchChunks, amxBatchGemmChunk, addr job)
           else:
             for bi in 0 ..< batchCount:
-              if N == 1:
-                amxSgemvRowMajor(M, K, addr ap[aOffsP[bi]], addr bp[bOffsP[bi]],
-                                 addr op32[bi * oSize], false)
-              else:
-                amxSgemvRowMajor(K, N, addr bp[bOffsP[bi]], addr ap[aOffsP[bi]],
-                                 addr op32[bi * oSize], true)
-          break amxPath
-        if batchCount > 1 and amxAvailable() and nt > 1 and perMatrixMacs >= 131_072:
-          var job = AmxBatchJob(ap: ap, bp: bp, op: op32,
-                                aOffs: aOffsP,
-                                bOffs: bOffsP,
-                                M: M, N: N, K: K, oSize: oSize, batchCount: batchCount)
-          parallelFor(batchChunks, amxBatchGemmChunk, addr job)
-        else:
-          for bi in 0 ..< batchCount:
-            amxSgemmRowMajor(M, N, K, addr ap[aOffsP[bi]], addr bp[bOffsP[bi]],
-                             addr op32[bi * oSize])
-        return
-    when defined(posix):
-      if systemBlasAvailable():
-        if (M == 1 or N == 1) and systemSgemvAvailable():
-          if batchCount > 1 and nt > 1 and sysblas.sysBlasHasThreadControl() and perMatrixMacs >= 65_536:
-            var job = SysBatchJob(ap: ap, bp: bp, op: op32,
-                                  aOffs: aOffsP,
-                                  bOffs: bOffsP,
-                                  M: M, N: N, K: K, oSize: oSize, batchCount: batchCount)
-            let tok = sysblas.sysBlasBeginParallel()
-            parallelFor(batchChunks, sysBatchGemvChunk, addr job)
-            sysblas.sysBlasEndParallel(tok)
+              amxSgemmRowMajor(M, N, K, addr ap[aOffsP[bi]], addr bp[bOffsP[bi]],
+                               addr op32[bi * oSize], false, false, alpha)
+          break mmBody
+      when defined(posix):
+        if systemBlasAvailable():
+          if (M == 1 or N == 1) and systemSgemvAvailable():
+            if batchCount > 1 and nt > 1 and sysblas.sysBlasHasThreadControl() and perMatrixMacs >= 65_536:
+              var job = SysBatchJob(ap: ap, bp: bp, op: op32,
+                                    aOffs: aOffsP,
+                                    bOffs: bOffsP,
+                                    M: M, N: N, K: K, oSize: oSize, batchCount: batchCount)
+              let tok = sysblas.sysBlasBeginParallel()
+              parallelFor(batchChunks, sysBatchGemvChunk, addr job)
+              sysblas.sysBlasEndParallel(tok)
+            else:
+              for bi in 0 ..< batchCount:
+                if N == 1:
+                  sysblas.sysSgemvRowMajor(M, K, addr ap[aOffsP[bi]], addr bp[bOffsP[bi]],
+                                           addr op32[bi * oSize], false)
+                else:
+                  sysblas.sysSgemvRowMajor(K, N, addr bp[bOffsP[bi]], addr ap[aOffsP[bi]],
+                                           addr op32[bi * oSize], true)
+          elif M != 1 and N != 1:
+            if batchCount > 1 and nt > 1 and sysblas.sysBlasHasThreadControl() and perMatrixMacs >= 131_072:
+              var job = SysBatchJob(ap: ap, bp: bp, op: op32,
+                                    aOffs: aOffsP,
+                                    bOffs: bOffsP,
+                                    M: M, N: N, K: K, oSize: oSize, batchCount: batchCount,
+                                    alpha: alpha)
+              let tok = sysblas.sysBlasBeginParallel()
+              parallelFor(batchChunks, sysBatchGemmChunk, addr job)
+              sysblas.sysBlasEndParallel(tok)
+            else:
+              for bi in 0 ..< batchCount:
+                sysblas.sysSgemmRowMajor(M, N, K, addr ap[aOffsP[bi]], addr bp[bOffsP[bi]],
+                                         addr op32[bi * oSize], false, false, alpha)
           else:
-            for bi in 0 ..< batchCount:
-              if N == 1:
-                sysblas.sysSgemvRowMajor(M, K, addr ap[aOffsP[bi]], addr bp[bOffsP[bi]],
-                                         addr op32[bi * oSize], false)
-              else:
-                sysblas.sysSgemvRowMajor(K, N, addr bp[bOffsP[bi]], addr ap[aOffsP[bi]],
-                                         addr op32[bi * oSize], true)
-        elif M != 1 and N != 1:
-          if batchCount > 1 and nt > 1 and sysblas.sysBlasHasThreadControl() and perMatrixMacs >= 131_072:
-            var job = SysBatchJob(ap: ap, bp: bp, op: op32,
-                                  aOffs: aOffsP,
-                                  bOffs: bOffsP,
-                                  M: M, N: N, K: K, oSize: oSize, batchCount: batchCount)
-            let tok = sysblas.sysBlasBeginParallel()
-            parallelFor(batchChunks, sysBatchGemmChunk, addr job)
-            sysblas.sysBlasEndParallel(tok)
-          else:
+            # sgemv unavailable: fall back to sgemm for vector cases.
             for bi in 0 ..< batchCount:
               sysblas.sysSgemmRowMajor(M, N, K, addr ap[aOffsP[bi]], addr bp[bOffsP[bi]],
                                        addr op32[bi * oSize])
-        else:
-          # sgemv unavailable: fall back to sgemm for vector cases.
-          for bi in 0 ..< batchCount:
-            sysblas.sysSgemmRowMajor(M, N, K, addr ap[aOffsP[bi]], addr bp[bOffsP[bi]],
-                                     addr op32[bi * oSize])
-        return
-    # Pure-Nim float32 fallback (no AMX and no BLAS, or BLAS disabled).
-    if M == 1 or N == 1:
-      var gj = PureGemvJob(ap: ap, bp: bp, dp: op32,
-                           aOffs: aOffsP,
-                           bOffs: bOffsP,
-                           M: M, N: N, K: K, oSize: oSize, batchCount: batchCount)
-      runPureGemvF32(gj, totalMacs)
-    else:
-      let unitsPerBatch = ((N + 255) div 256) * ((M + 3) div 4)
-      var pj = PureGemmJob(ap: ap, bp: bp, dp: op32,
-                           aOffs: aOffsP,
-                           bOffs: bOffsP,
-                           M: M, N: N, K: K, aStrideM: K, aStrideK: 1,
-                           blocksPerBatch: unitsPerBatch,
-                           totalUnits: batchCount * unitsPerBatch,
-                           alpha: 1.0'f32, bias: nil, act: 0'u8)
-      runPureGemmF32(pj, totalMacs)
+          break mmBody
+      # Pure-Nim float32 fallback (no AMX and no BLAS, or BLAS disabled).
+      if M == 1 or N == 1:
+        var gj = PureGemvJob(ap: ap, bp: bp, dp: op32,
+                             aOffs: aOffsP,
+                             bOffs: bOffsP,
+                             M: M, N: N, K: K, oSize: oSize, batchCount: batchCount)
+        runPureGemvF32(gj, totalMacs)
+      else:
+        let unitsPerBatch = ((N + 255) div 256) * ((M + 3) div 4)
+        var pj = PureGemmJob(ap: ap, bp: bp, dp: op32,
+                             aOffs: aOffsP,
+                             bOffs: bOffsP,
+                             M: M, N: N, K: K, aStrideM: K, aStrideK: 1,
+                             blocksPerBatch: unitsPerBatch,
+                             totalUnits: batchCount * unitsPerBatch,
+                             alpha: alpha, bias: nil, act: 0'u8)
+        runPureGemmF32(pj, totalMacs)
+    if (M == 1 or N == 1) and alpha != 1.0'f32:
+      let nVec = batchCount * oSize
+      for i in 0 ..< nVec: op32[i] = op32[i] * alpha
   else:
     let apT = cast[ptr UncheckedArray[T]](addr a.data[0])
     let bpT = cast[ptr UncheckedArray[T]](addr b.data[0])
@@ -1527,6 +1548,8 @@ proc matMulAll[T](a, b, outp: Tensor, M, N, K: int, aWasVec, bWasVec: bool) =
     else:
       for bi in 0 ..< batchCount:
         matMul2DKernel[T](apT, bpT, opT, aOffsP[bi], bOffsP[bi], bi * oSize, M, N, K)
+    if alpha != 1.0'f32:
+      for i in 0 ..< batchCount * oSize: opT[i] = opT[i] * T(alpha)
 
 proc evalMatMul*(op: Op, inputs: openArray[Tensor]): Tensor =
   let a0 = inputs[0]
@@ -1559,7 +1582,7 @@ proc evalMatMul*(op: Op, inputs: openArray[Tensor]): Tensor =
   var outp = newTensorRaw(dt, outDims)  # every element written by matMulAll
   # reshape inputs to contiguous 2D-friendly layout (already contiguous)
   withNumericType(dt):
-    matMulAll[Elem](a, b, outp, M, N, K, aWasVec, bWasVec)
+    matMulAll[Elem](a, b, outp, M, N, K, aWasVec, bWasVec, float32(op.alpha))
   if outDt != dt:
     outp = outp.convertTo(outDt)
   outp

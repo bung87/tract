@@ -102,7 +102,9 @@ let outputs = state.run(@[inputTensor])   # seq[Tensor]
 - `optim.nim` — constant folding, identity / inference-mode Dropout removal,
   BatchNorm folding into the preceding Conv (fresh weight/bias constants, safe
   when initializers are shared), Conv activation / residual epilogue fusion,
-  `MatMul` + bias `Add` fusion into `Gemm`, exact (erf) GELU subgraph recognition,
+  `MatMul` + bias `Add` fusion into `Gemm`, scalar `Mul` scale folding into
+  `MatMul`/`Gemm` `alpha` (and `Gemm` `beta`), `Sigmoid` + `Mul` SiLU pattern
+  fusion, exact (erf) GELU subgraph recognition,
   `Gemm` + exact GELU epilogue fusion (BiasGelu), residual `Add` +
   `LayerNormalization` fusion (SkipLayerNorm), and dead code elimination
   (shared intermediate nodes are kept whenever other consumers or graph

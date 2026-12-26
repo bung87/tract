@@ -88,7 +88,8 @@ type
     seed*: int64
 
 proc newOp*(kind: OpKind, name = ""): Op =
-  Op(kind: kind, name: name, group: 1, largest: true, sorted: true)
+  result = Op(kind: kind, name: name, group: 1, largest: true, sorted: true)
+  if kind in {okMatMul, okGemm}: result.alpha = 1.0'f32
 
 proc constOp*(t: Tensor, name = ""): Op =
   result = newOp(okConst, name)
