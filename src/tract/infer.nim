@@ -118,6 +118,8 @@ proc inferWhere(op: Op, inputs: openArray[InputInfo]): seq[Fact] =
 
 proc inferSoftmax(op: Op, inputs: openArray[InputInfo]): seq[Fact] =
   let x = reqFact(op, inputs, 0)
+  if op.fusedAdd:
+    discard reqFact(op, inputs, 1)
   let axis = if op.hasAxis: normalizeAxis(op.axis, x.dims.len) else: x.dims.len - 1
   discard axis
   @[x]

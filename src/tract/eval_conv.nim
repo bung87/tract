@@ -1426,14 +1426,15 @@ proc evalMaxPool*(op: Op, inputs: openArray[Tensor], nOutputs: int): seq[Tensor]
   let outSpNum = prodInts(spec.outSp)
   let inSpStr = stridesFor(inSp)
   var outShape = @[N, C] & spec.outSp
-  var outp = newTensorUninit(dt, outShape)
-  var idxp = newTensorUninit(dtI64, outShape)
+  var outp = newTensorRaw(dt, outShape)
   let wantIdx = nOutputs >= 2
+  var idxp: Tensor = nil
+  if wantIdx: idxp = newTensorRaw(dtI64, outShape)
   let kNum = prodInts(kernel)
   withNumericType(dt):
     let xp = cast[ptr UncheckedArray[Elem]](addr x.data[0])
     let op64 = cast[ptr UncheckedArray[Elem]](addr outp.data[0])
-    let ip64 = cast[ptr UncheckedArray[int64]](addr idxp.data[0])
+    let ip64 = cast[ptr UncheckedArray[int64]](if wantIdx: addr idxp.data[0] else: nil)
     var oFlat = 0
     var opos = newSeq[int](spatial)
     var kpos = newSeq[int](spatial)
@@ -1502,7 +1503,7 @@ proc evalAveragePool*(op: Op, inputs: openArray[Tensor]): Tensor =
   let outSpNum = prodInts(spec.outSp)
   let inSpStr = stridesFor(inSp)
   var outShape = @[N, C] & spec.outSp
-  var outp = newTensorUninit(cdt, outShape)
+  var outp = newTensorRaw(cdt, outShape)
   let kNum = prodInts(kernel)
   withNumericType(cdt):
     let xp = cast[ptr UncheckedArray[Elem]](addr x.data[0])
@@ -1555,7 +1556,7 @@ proc evalGlobalPool*(op: Op, inputs: openArray[Tensor]): Tensor =
   let spNum = prodInts(x.shape[2 ..< x.shape.len])
   var outShape = @[N, C]
   for i in 2..<x.shape.len: outShape.add 1
-  var outp = newTensorUninit(cdt, outShape)
+  var outp = newTensorRaw(cdt, outShape)
   let isMax = op.kind == okGlobalMaxPool
   withNumericType(cdt):
     let xp = cast[ptr UncheckedArray[Elem]](addr x.data[0])
@@ -1621,7 +1622,7 @@ proc evalBatchNorm*(op: Op, inputs: openArray[Tensor]): Tensor =
   let C = x.shape[1]
   let spNum = prodInts(x.shape[2 ..< rank])
   check(params[0].numel == C, "BatchNormalization: scale size mismatch")
-  var outp = newTensorUninit(dt, x.shape)
+  var outp = newTensorRaw(dt, x.shape)
   withNumericType(dt):
     let xp = cast[ptr UncheckedArray[Elem]](addr x.data[0])
     let op64 = cast[ptr UncheckedArray[Elem]](addr outp.data[0])

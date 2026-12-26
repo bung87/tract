@@ -292,7 +292,7 @@ proc evalTranspose*(op: Op, inputs: openArray[Tensor]): Tensor =
     if p != i: isIdentity = false
   if isIdentity or rank <= 1:
     return x
-  result = newTensorUninit(x.dtype, outShape)
+  result = newTensorRaw(x.dtype, outShape)
   let n = x.numel
   if n == 0: return
   let esz = dtypeSize(x.dtype)
@@ -384,7 +384,7 @@ proc evalConcat*(op: Op, inputs: openArray[Tensor]): Tensor =
     check(t.shape.len == rank, "Concat: input rank mismatch")
     sumAxis += t.shape[axis]
   outShape[axis] = sumAxis
-  result = newTensorUninit(dt, outShape)
+  result = newTensorRaw(dt, outShape)
   let esz = dtypeSize(dt)
   let outer = prodInts(outShape[0 ..< axis])
   let inner = prodInts(outShape[axis + 1 ..< rank])
@@ -475,7 +475,7 @@ proc evalSlice*(op: Op, inputs: openArray[Tensor]): Tensor =
     first[ax] = r.first
     stepArr[ax] = int(steps[i])
     outShape[ax] = r.count
-  result = newTensorUninit(x.dtype, outShape)
+  result = newTensorRaw(x.dtype, outShape)
   let n = result.numel
   if n == 0 or x.numel == 0: return
   let esz = dtypeSize(x.dtype)
@@ -498,7 +498,7 @@ proc evalGather*(op: Op, inputs: openArray[Tensor]): Tensor =
   let axis = normalizeAxis(if op.hasAxis: op.axis else: op.gatherAxis, rank)
   let idxVals = intsOf(indices)
   let outShape = data.shape[0 ..< axis] & indices.shape & data.shape[axis + 1 ..< rank]
-  result = newTensorUninit(data.dtype, outShape)
+  result = newTensorRaw(data.dtype, outShape)
   if result.numel == 0: return
   let esz = dtypeSize(data.dtype)
   let outer = prodInts(data.shape[0 ..< axis])
@@ -553,7 +553,7 @@ proc evalPad*(op: Op, inputs: openArray[Tensor]): Tensor =
   for i in 0..<rank:
     outShape[i] = x.shape[i] + padB[i] + padE[i]
     check(outShape[i] >= 0, "Pad: negative output dimension on axis " & $i)
-  result = newTensorUninit(x.dtype, outShape)
+  result = newTensorRaw(x.dtype, outShape)
   let n = result.numel
   if n == 0: return
   let esz = dtypeSize(x.dtype)
@@ -608,7 +608,7 @@ proc evalTile*(op: Op, inputs: openArray[Tensor]): Tensor =
   for i in 0..<x.shape.len:
     check(reps[i] >= 0, "Tile: negative repeat")
     outShape[i] = x.shape[i] * int(reps[i])
-  result = newTensorUninit(x.dtype, outShape)
+  result = newTensorRaw(x.dtype, outShape)
   let n = result.numel
   if n == 0: return
   let esz = dtypeSize(x.dtype)
@@ -631,7 +631,7 @@ proc evalExpand*(op: Op, inputs: openArray[Tensor]): Tensor =
   var target = newSeq[int](targetRaw.len)
   for i, v in targetRaw: target[i] = int(v)
   let outShape = broadcastShapes(x.shape, target)
-  result = newTensorUninit(x.dtype, outShape)
+  result = newTensorRaw(x.dtype, outShape)
   let n = result.numel
   if n == 0: return
   let esz = dtypeSize(x.dtype)
@@ -786,7 +786,7 @@ proc resizeAxis[T](x: Tensor, axis, outLen: int, mode, coordMode, nearestMode: s
   let inner = prodInts(shape[axis + 1 ..< shape.len])
   var outShape = shape
   outShape[axis] = outLen
-  result = newTensorUninit(x.dtype, outShape)
+  result = newTensorRaw(x.dtype, outShape)
   let n = result.numel
   if n == 0: return
   var taps: seq[seq[Tap]]

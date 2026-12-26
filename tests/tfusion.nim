@@ -487,4 +487,59 @@ proc geluEpilogueNotScaled(m: Model) =
 checkGraph(makeGeluGemmScale, @[randTensor([8, 16], 105)],
            "Gemm+GELU outer scale not folded into alpha", 1e-5, geluEpilogueNotScaled)
 
+# --- Softmax bias (Add -> Softmax/LogSoftmax) fusion --------------------------
+
+proc makeSoftmaxBiasAdd(inShape, bShape: openArray[int], axis = -1, scalarBias = false,
+                        sharedAdd = false, useLog = false, f64 = false): Model =
+  result = newModel()
+  let dt = if f64: dtF64 else: dtF32
+  var xT = randTensor(inShape, 111)
+  var bT = if scalarBias: scalar(0.5'f32) else: randTensor(bShape, 112)
+  if f64:
+    xT = xT.convertTo(dtF64)
+    bT = bT.convertTo(dtF64)
+  let x = result.addInput("x", factOfTensor(xT))
+  let b = if scalarBias: result.addConst(bT, "b") else: result.addInput("b", factOfTensor(bT))
+  let addN = result.addNode(newOp(okAdd), [x, b], name = "add")
+  let sm = result.addNode(newOp(if useLog: okLogSoftmax else: okSoftmax), [addN], name = "sm")
+  result.nodes[sm.node].op.axis = axis
+  result.nodes[sm.node].op.hasAxis = true
+  result.addOutput(sm, "out")
+  if sharedAdd:
+    result.addOutput(addN, "add_out")
+
+proc oneFusedSoftmax(m: Model) =
+  var found = false
+  for n in m.nodes:
+    if n.op.kind in {okSoftmax, okLogSoftmax}:
+      found = true
+      doAssert n.op.fusedAdd and n.inputs.len == 2, "expected fusedAdd Softmax"
+  doAssert found and countKind(m, okAdd) == 0, "expected no standalone Add"
+
+checkGraph(proc(): Model = makeSoftmaxBiasAdd([2, 12, 197], [197]), @[randTensor([2, 12, 197], 111), randTensor([197], 112)],
+           "Softmax + last-dim bias vector", 1e-5, oneFusedSoftmax)
+checkGraph(proc(): Model = makeSoftmaxBiasAdd([2, 5, 6], [2, 5, 6], axis = 1), @[randTensor([2, 5, 6], 111), randTensor([2, 5, 6], 112)],
+           "Strided Softmax (inner != 1) + full-shape bias", 1e-5, oneFusedSoftmax)
+checkGraph(proc(): Model = makeSoftmaxBiasAdd([2, 16], [], scalarBias = true), @[randTensor([2, 16], 111)],
+           "Softmax + scalar bias", 1e-5, oneFusedSoftmax)
+checkGraph(proc(): Model = makeSoftmaxBiasAdd([2, 4, 16], [1, 1, 16]), @[randTensor([2, 4, 16], 111), randTensor([1, 1, 16], 112)],
+           "Softmax + [1,1,S] broadcast bias", 1e-5, oneFusedSoftmax)
+checkGraph(proc(): Model = makeSoftmaxBiasAdd([2, 4, 16], [16], useLog = true), @[randTensor([2, 4, 16], 111), randTensor([16], 112)],
+           "LogSoftmax + bias vector", 1e-4, oneFusedSoftmax)
+checkGraph(proc(): Model = makeSoftmaxBiasAdd([2, 16], [16], f64 = true), @[randTensor([2, 16], 111).convertTo(dtF64), randTensor([16], 112).convertTo(dtF64)],
+           "Softmax f64 + bias vector", 1e-9, oneFusedSoftmax)
+
+proc softAddNotFused(m: Model) =
+  var found = false
+  for n in m.nodes:
+    if n.op.kind in {okSoftmax, okLogSoftmax}:
+      found = true
+      doAssert not n.op.fusedAdd and n.inputs.len == 1
+  doAssert found and countKind(m, okAdd) == 1
+
+checkGraph(proc(): Model = makeSoftmaxBiasAdd([2, 16], [16], sharedAdd = true), @[randTensor([2, 16], 111), randTensor([16], 112)],
+           "Softmax shared Add skip", 1e-5, softAddNotFused)
+checkGraph(proc(): Model = makeSoftmaxBiasAdd([2, 16, 8], [1, 16, 1]), @[randTensor([2, 16, 8], 111), randTensor([1, 16, 1], 112)],
+           "Softmax unsupported broadcast bias skip", 1e-5, softAddNotFused)
+
 echo "fusion tests passed"

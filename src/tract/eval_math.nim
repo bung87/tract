@@ -375,7 +375,7 @@ proc unaryIntKernel[T](kind: OpKind, a, outT: Tensor) =
 proc evalUnary*(op: Op, inputs: openArray[Tensor]): Tensor =
   let a = inputs[0]
   let dt = if op.kind == okNot: dtBool else: a.dtype
-  result = newTensorUninit(dt, a.shape)
+  result = newTensorRaw(dt, a.shape)
   if a.numel == 0: return
   if op.kind == okNot:
     let sp = cast[ptr UncheckedArray[byte]](addr a.data[0])
@@ -385,7 +385,7 @@ proc evalUnary*(op: Op, inputs: openArray[Tensor]): Tensor =
     return
   if dt in {dtF16, dtBF16}:
     let af = a.convertTo(dtF32)
-    var rf = newTensorUninit(dtF32, a.shape)
+    var rf = newTensorRaw(dtF32, a.shape)
     if op.kind == okGelu:
       unaryGeluKernel[float32](op.mode == "tanh", af, rf)
     else:
@@ -423,11 +423,11 @@ proc evalClip*(op: Op, inputs: openArray[Tensor]): Tensor =
   if hasMax:
     check(inputs[2].numel == 1, "Clip: max must be a scalar")
     hi = inputs[2].toFloats()[0]
-  result = newTensorUninit(dt, a.shape)
+  result = newTensorRaw(dt, a.shape)
   if n == 0: return
   if dt in {dtF16, dtBF16}:
     let af = a.convertTo(dtF32)
-    var rf = newTensorUninit(dtF32, a.shape)
+    var rf = newTensorRaw(dtF32, a.shape)
     let sp = cast[ptr UncheckedArray[float32]](addr af.data[0])
     let dp = cast[ptr UncheckedArray[float32]](addr rf.data[0])
     for i in 0..<n:
@@ -721,16 +721,16 @@ proc evalBinary*(op: Op, inputs: openArray[Tensor]): Tensor =
     b = b.convertTo(dtF32)
     dt = dtF32
     # 16-bit floats promote to f32 for compute, convert back below
-    var outF = newTensorUninit(dtF32, outShape)
+    var outF = newTensorRaw(dtF32, outShape)
     withElemType(dt):
       binaryArithKernel[Elem](kind, a, b, outF, op.fmod)
     return outF.convertTo(a0.dtype)
   if isCmp or isLogic:
-    result = newTensorUninit(dtBool, outShape)
+    result = newTensorRaw(dtBool, outShape)
     withElemType(dt):
       binaryCmpKernel[Elem](kind, a, b, result)
   else:
-    result = newTensorUninit(dt, outShape)
+    result = newTensorRaw(dt, outShape)
     withElemType(dt):
       binaryArithKernel[Elem](kind, a, b, result, op.fmod)
 
@@ -765,7 +765,7 @@ proc evalWhere*(op: Op, inputs: openArray[Tensor]): Tensor =
   # cond is bool (one byte per element)
   var condBytes = cond
   if cond.dtype != dtBool: condBytes = cond.convertTo(dtBool)
-  var outp = newTensorUninit(dt, oShape)
+  var outp = newTensorRaw(dt, oShape)
   let n = outp.numel
   if n > 0:
     let cStr = broadcastStrides(condBytes.shape, oShape)
@@ -803,14 +803,82 @@ proc evalWhere*(op: Op, inputs: openArray[Tensor]): Tensor =
 # ---------------------------------------------------------------------------
 
 type SoftmaxJob[T] = object
-  ap, dp: ptr UncheckedArray[T]
+  ap, bp, dp: ptr UncheckedArray[T]
   totalRows, axisDim, rowStride: int
   isLog: bool
+  biasMode: uint8
 
 proc softmaxRows[T: SomeFloat](j: ptr SoftmaxJob[T], r0, r1: int) =
   let axisDim = j.axisDim
   let rowStride = j.rowStride
   let isLog = j.isLog
+  if j.bp != nil:
+    for r in r0 ..< r1:
+      let rowBase = r * rowStride
+      let bpBase = (if j.biasMode == 0'u8: rowBase else: 0)
+      let bpStride = (if j.biasMode == 1'u8: 0 else: 1)
+      var mx = -Inf
+      for k in 0 ..< axisDim:
+        let v = T(j.ap[rowBase + k] + j.bp[bpBase + k * bpStride])
+        let vf = float64(v)
+        if vf > mx or vf != vf: mx = vf
+      when T is float32:
+        if mx > -Inf and mx < Inf:
+          let mx32 = float32(mx)
+          if not isLog:
+            for k in 0 ..< axisDim:
+              j.dp[rowBase + k] = expF32Fast((j.ap[rowBase + k] + j.bp[bpBase + k * bpStride]) - mx32)
+            var s0 = 0.0'f32
+            var s1 = 0.0'f32
+            var s2 = 0.0'f32
+            var s3 = 0.0'f32
+            var k = 0
+            while k + 4 <= axisDim:
+              s0 += j.dp[rowBase + k]
+              s1 += j.dp[rowBase + k + 1]
+              s2 += j.dp[rowBase + k + 2]
+              s3 += j.dp[rowBase + k + 3]
+              k += 4
+            while k < axisDim:
+              s0 += j.dp[rowBase + k]
+              inc k
+            let invSum = float32(1.0 / float64((s0 + s1) + (s2 + s3)))
+            for k in 0 ..< axisDim:
+              j.dp[rowBase + k] = j.dp[rowBase + k] * invSum
+          else:
+            var s0 = 0.0'f32
+            var s1 = 0.0'f32
+            var k = 0
+            while k + 2 <= axisDim:
+              s0 += expF32Fast((j.ap[rowBase + k] + j.bp[bpBase + k * bpStride]) - mx32)
+              s1 += expF32Fast((j.ap[rowBase + k + 1] + j.bp[bpBase + (k + 1) * bpStride]) - mx32)
+              k += 2
+            while k < axisDim:
+              s0 += expF32Fast((j.ap[rowBase + k] + j.bp[bpBase + k * bpStride]) - mx32)
+              inc k
+            let lsum = ln(float64(s0 + s1))
+            for k in 0 ..< axisDim:
+              let v = T(j.ap[rowBase + k] + j.bp[bpBase + k * bpStride])
+              j.dp[rowBase + k] = T(float64(v) - mx - lsum)
+          continue
+      var sum = 0.0
+      for k in 0 ..< axisDim:
+        let idx = rowBase + k
+        let e = exp(float64(j.ap[idx] + j.bp[bpBase + k * bpStride]) - mx)
+        j.dp[idx] = T(e)
+        sum += e
+      if isLog:
+        let lsum = ln(sum)
+        for k in 0 ..< axisDim:
+          let idx = rowBase + k
+          let x = T(j.ap[idx] + j.bp[bpBase + k * bpStride])
+          j.dp[idx] = T(float64(x) - mx - lsum)
+      else:
+        let invSum = 1.0 / sum
+        for k in 0 ..< axisDim:
+          let idx = rowBase + k
+          j.dp[idx] = T(float64(j.dp[idx]) * invSum)
+    return
   for r in r0 ..< r1:
     let rowBase = r * rowStride
     var mx = -Inf
@@ -882,13 +950,103 @@ proc softmaxChunk[T](arg: pointer, chunk, nChunks: int) {.nimcall, gcsafe.} =
   softmaxRows[T](j, r0, r1)
 
 type StridedSoftmaxJob[T] = object
-  ap, dp: ptr UncheckedArray[T]
+  ap, bp, dp: ptr UncheckedArray[T]
   outer, axisDim, inner: int
   isLog: bool
+  biasMode: uint8
 
 proc softmaxStridedBand[T: SomeFloat](j: ptr StridedSoftmaxJob[T], o0, o1: int) =
   let inner = j.inner
   let axisDim = j.axisDim
+  if j.bp != nil:
+    when T is float32:
+      let ap = j.ap
+      let bp = j.bp
+      let dp = j.dp
+      let isLog = j.isLog
+      let scalarBias = j.biasMode == 1'u8
+      for o in o0 ..< o1:
+        let oBase = o * axisDim * inner
+        var jj = 0
+        while jj + 4 <= inner:
+          let rb = oBase + jj
+          var mx: array[4, float32] = [float32(-Inf), float32(-Inf), float32(-Inf), float32(-Inf)]
+          for k in 0 ..< axisDim:
+            let b = rb + k * inner
+            for u in 0 ..< 4:
+              let v = ap[b + u] + (if scalarBias: bp[0] else: bp[b + u])
+              if v > mx[u] or v != v: mx[u] = v
+          var s: array[4, float32] = [0.0'f32, 0.0'f32, 0.0'f32, 0.0'f32]
+          for k in 0 ..< axisDim:
+            let b = rb + k * inner
+            for u in 0 ..< 4:
+              let e = expF32Fast((ap[b + u] + (if scalarBias: bp[0] else: bp[b + u])) - mx[u])
+              dp[b + u] = e
+              s[u] += e
+          if isLog:
+            var lsum: array[4, float32]
+            for u in 0 ..< 4: lsum[u] = float32(ln(float64(s[u])))
+            for k in 0 ..< axisDim:
+              let b = rb + k * inner
+              for u in 0 ..< 4:
+                dp[b + u] = (ap[b + u] + (if scalarBias: bp[0] else: bp[b + u])) - mx[u] - lsum[u]
+          else:
+            var invS: array[4, float32]
+            for u in 0 ..< 4: invS[u] = float32(1.0 / float64(s[u]))
+            for k in 0 ..< axisDim:
+              let b = rb + k * inner
+              for u in 0 ..< 4:
+                dp[b + u] = dp[b + u] * invS[u]
+          jj += 4
+        while jj < inner:
+          let rowBase = oBase + jj
+          var mx = -Inf
+          for k in 0 ..< axisDim:
+            let v = float64(ap[rowBase + k * inner] + (if scalarBias: bp[0] else: bp[rowBase + k * inner]))
+            if v > mx or v != v: mx = v
+          var sum = 0.0
+          for k in 0 ..< axisDim:
+            let e = exp(float64(ap[rowBase + k * inner] + (if scalarBias: bp[0] else: bp[rowBase + k * inner])) - mx)
+            dp[rowBase + k * inner] = float32(e)
+            sum += e
+          if isLog:
+            let lsum = ln(sum)
+            for k in 0 ..< axisDim:
+              let idx = rowBase + k * inner
+              dp[idx] = float32(float64(ap[idx] + (if scalarBias: bp[0] else: bp[idx])) - mx - lsum)
+          else:
+            let invSum = 1.0 / sum
+            for k in 0 ..< axisDim:
+              let idx = rowBase + k * inner
+              dp[idx] = float32(float64(dp[idx]) * invSum)
+          inc jj
+      return
+    for o in o0 ..< o1:
+      let oBase = o * axisDim * inner
+      for jj in 0 ..< inner:
+        let rowBase = oBase + jj
+        var mx = -Inf
+        for k in 0 ..< axisDim:
+          let idx = rowBase + k * inner
+          let v = float64(j.ap[idx] + (if j.biasMode == 1'u8: j.bp[0] else: j.bp[idx]))
+          if v > mx or v != v: mx = v
+        var sum = 0.0
+        for k in 0 ..< axisDim:
+          let idx = rowBase + k * inner
+          let e = exp(float64(j.ap[idx] + (if j.biasMode == 1'u8: j.bp[0] else: j.bp[idx])) - mx)
+          j.dp[idx] = T(e)
+          sum += e
+        if j.isLog:
+          let lsum = ln(sum)
+          for k in 0 ..< axisDim:
+            let idx = rowBase + k * inner
+            j.dp[idx] = T(float64(j.ap[idx] + (if j.biasMode == 1'u8: j.bp[0] else: j.bp[idx])) - mx - lsum)
+        else:
+          let invSum = 1.0 / sum
+          for k in 0 ..< axisDim:
+            let idx = rowBase + k * inner
+            j.dp[idx] = T(float64(j.dp[idx]) * invSum)
+    return
   when T is float32:
     # Process 4 inner lanes together so loads, expF32Fast and stores vectorize
     # along contiguous memory instead of striding scalar exp calls.
@@ -984,7 +1142,7 @@ proc softmaxStridedChunk[T](arg: pointer, chunk, nChunks: int) {.nimcall, gcsafe
   let o1 = ((chunk + 1) * j.outer) div nChunks
   softmaxStridedBand[T](j, o0, o1)
 
-proc softmaxKernel[T: SomeFloat](op: Op, a, outT: Tensor) =
+proc softmaxKernel[T: SomeFloat](op: Op, a, outT: Tensor, b: Tensor = nil) =
   let n = a.numel
   if n == 0: return
   let shape = a.shape
@@ -1007,10 +1165,13 @@ proc softmaxKernel[T: SomeFloat](op: Op, a, outT: Tensor) =
   let ap = cast[ptr UncheckedArray[T]](addr a.data[0])
   let dp = cast[ptr UncheckedArray[T]](addr outT.data[0])
   let isLog = op.kind == okLogSoftmax
+  let bMode: uint8 = (if b == nil or b.shape == a.shape: 0'u8
+                      elif b.numel == 1: 1'u8 else: 2'u8)
+  let bp = if b != nil: cast[ptr UncheckedArray[T]](addr b.data[0]) else: nil
   if inner != 1:
     # Non-last-axis softmax: parallelize over independent outer slabs.
-    var job = StridedSoftmaxJob[T](ap: ap, dp: dp, outer: outer, axisDim: axisDim,
-                                   inner: inner, isLog: isLog)
+    var job = StridedSoftmaxJob[T](ap: ap, bp: bp, dp: dp, outer: outer, axisDim: axisDim,
+                                   inner: inner, isLog: isLog, biasMode: bMode)
     let totalElems = outer * inner * axisDim
     if outer >= 4 and totalElems >= 262_144 and threadCount() > 1:
       let nChunks = min(outer, threadCount())
@@ -1020,8 +1181,8 @@ proc softmaxKernel[T: SomeFloat](op: Op, a, outT: Tensor) =
     softmaxStridedBand[T](addr job, 0, outer)
     return
   let totalRows = outer
-  var job = SoftmaxJob[T](ap: ap, dp: dp, totalRows: totalRows, axisDim: axisDim,
-                          rowStride: axisDim, isLog: isLog)
+  var job = SoftmaxJob[T](ap: ap, bp: bp, dp: dp, totalRows: totalRows, axisDim: axisDim,
+                          rowStride: axisDim, isLog: isLog, biasMode: bMode)
   let totalElems = totalRows * axisDim
   if totalElems >= 131_072 and threadCount() > 1 and totalRows >= 8:
     var nChunks = min(totalRows, threadCount() * 2)
@@ -1032,13 +1193,29 @@ proc softmaxKernel[T: SomeFloat](op: Op, a, outT: Tensor) =
   softmaxRows[T](addr job, 0, totalRows)
 
 proc evalSoftmax*(op: Op, inputs: openArray[Tensor]): Tensor =
+  if op.fusedAdd:
+    check(inputs.len == 2 and not inputs[1].isNil,
+          opName(op) & " fusedAdd expects input and bias tensors")
+    let origDt = inputs[0].dtype
+    var x = inputs[0]
+    var b = inputs[1]
+    if origDt in {dtF16, dtBF16}: x = x.convertTo(dtF32)
+    if b.dtype != x.dtype: b = b.convertTo(x.dtype)
+    result = newTensorRaw(x.dtype, x.shape)
+    if x.dtype == dtF32:
+      softmaxKernel[float32](op, x, result, b)
+    else:
+      softmaxKernel[float64](op, x, result, b)
+    if origDt != x.dtype:
+      return result.convertTo(origDt)
+    return result
   let a = inputs[0]
   if a.dtype in {dtF16, dtBF16}:
     var af = a.convertTo(dtF32)
-    var rf = newTensorUninit(dtF32, a.shape)
+    var rf = newTensorRaw(dtF32, a.shape)
     softmaxKernel[float32](op, af, rf)
     return rf.convertTo(a.dtype)
-  result = newTensorUninit(a.dtype, a.shape)
+  result = newTensorRaw(a.dtype, a.shape)
   if a.dtype == dtF32:
     softmaxKernel[float32](op, a, result)
   elif a.dtype == dtF64:

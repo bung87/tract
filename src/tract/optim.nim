@@ -9,9 +9,10 @@
 ##  * exact GELU (erf) subgraph recognition
 ##  * Gemm + exact GELU epilogue fusion (BiasGelu when bias present)
 ##  * residual Add + LayerNormalization fusion (SkipLayerNorm)
+##  * Add(bias) + Softmax/LogSoftmax fusion into Softmax (fusedAdd)
 ##  * dead code elimination (only nodes reachable from the outputs survive)
 import std/[tables, math]
-import errors, dtype, dim, tensor, fact, op, eval, model
+import errors, dtype, dim, tensor, fact, op, eval, model, shapes
 
 # ---------------------------------------------------------------------------
 # Constant folding + identity elimination
@@ -677,6 +678,59 @@ proc fuseMatMulGemmScale(m: Model): bool =
       n.facts = @[]
       result = true
 
+proc fuseSoftmaxBias(m: Model): bool =
+  ## Fuses `Softmax(Add(x, bias))` (also LogSoftmax) when Add output is not
+  ## shared into Softmax `fusedAdd` with inputs `[x, bias]`. Supported bias
+  ## layouts match stageSoftmaxBias: same shape as x, scalar, or last-axis
+  ## broadcast vector (only when Softmax inner == 1). `x` must itself have the
+  ## full Softmax output shape so staging indexes it contiguously.
+  let (uses, _) = liveUseCounts(m)
+  for i in 0 ..< m.nodes.len:
+    let n = m.nodes[i]
+    if n.op.kind notin {okSoftmax, okLogSoftmax} or n.nOutputs != 1 or
+       n.inputs.len != 1 or n.op.fusedAdd: continue
+    if n.facts.len != 1 or not n.facts[0].isFullyConcrete or
+       n.facts[0].dtype notin {dtF32, dtF64}: continue
+    let xEdge = n.inputs[0]
+    if xEdge.slot != 0 or xEdge.node < 0 or xEdge.node >= m.nodes.len: continue
+    if uses.getOrDefault((xEdge.node, xEdge.slot), 0) != 1: continue
+    let a = m.nodes[xEdge.node]
+    if a.op.kind != okAdd or a.nOutputs != 1 or a.inputs.len != 2: continue
+    let outDims = n.facts[0].dims
+    let outShape = n.facts[0].concreteShape
+    let rank = outShape.len
+    if rank == 0: continue
+    let axis = if n.op.legacySoftmax:
+                 normalizeAxis(if n.op.hasAxis: n.op.axis else: 1, rank)
+               else:
+                 normalizeAxis(if n.op.hasAxis: n.op.axis else: -1, rank)
+    let axisDim = outShape[axis]
+    let inner = prodInts(outShape[axis + 1 ..< rank])
+    for bSlot in 0 ..< 2:
+      let bEdge = a.inputs[bSlot]
+      let xCand = a.inputs[1 - bSlot]
+      if not edgeFactOk(m, xCand) or not edgeFactOk(m, bEdge): continue
+      let fX = m.nodes[xCand.node].facts[xCand.slot]
+      let fB = m.nodes[bEdge.node].facts[bEdge.slot]
+      if not fX.isFullyConcrete or not fB.isFullyConcrete: continue
+      if fX.dtype != n.facts[0].dtype or fB.dtype != n.facts[0].dtype: continue
+      if fX.concreteShape != outShape: continue
+      let bShape = fB.concreteShape
+      var biasOk = bShape == outShape or prodInts(bShape) == 1
+      if not biasOk and inner == 1 and bShape.len > 0 and bShape[^1] == axisDim:
+        var leadingOne = true
+        for d in 0 ..< bShape.len - 1:
+          if bShape[d] != 1: leadingOne = false; break
+        if leadingOne: biasOk = true
+      if not biasOk: continue
+      var sop = cloneOp(n.op)
+      sop.fusedAdd = true
+      n.op = sop
+      n.inputs = @[xCand, bEdge]
+      n.facts = @[]
+      result = true
+      break
+
 proc optimizeModel*(m: Model): Model =
   ## Run all optimization passes to a fixed point. The input model is not
   ## modified structurally (nodes/ops are replaced on fresh lists).
@@ -711,6 +765,9 @@ proc optimizeModel*(m: Model): Model =
     if fuseGemmGelu(result):
       continue
     if fuseSkipLayerNorm(result):
+      inferModelFacts(result)
+      continue
+    if fuseSoftmaxBias(result):
       inferModelFacts(result)
       continue
     break

@@ -31,7 +31,7 @@ proc evalReduce*(op: Op, inputs: openArray[Tensor]): Tensor =
   if dt in {dtF16, dtBF16}:
     x = x.convertTo(dtF32)
     dt = dtF32
-  var outp = newTensorUninit(dt, outShape)
+  var outp = newTensorRaw(dt, outShape)
   let outNumel = outp.numel
   var redShape: seq[int]
   for a in redAxes: redShape.add x.shape[a]
@@ -157,7 +157,7 @@ proc evalArgMinMax*(op: Op, inputs: openArray[Tensor]): Tensor =
     if i == axis:
       if op.keepDims: outShape.add 1
     else: outShape.add d
-  result = newTensorUninit(dtI64, outShape)
+  result = newTensorRaw(dtI64, outShape)
   var x = x0
   var dt = x0.dtype
   if dt in {dtF16, dtBF16}:
@@ -191,7 +191,7 @@ proc evalCumSum*(op: Op, inputs: openArray[Tensor]): Tensor =
   let outer = prodInts(x.shape[0 ..< axis])
   let axisDim = x.shape[axis]
   let inner = prodInts(x.shape[axis + 1 ..< x.shape.len])
-  result = newTensorUninit(x.dtype, x.shape)
+  result = newTensorRaw(x.dtype, x.shape)
   let n = x.numel
   if n == 0: return
   withNumericType(x.dtype):
@@ -233,8 +233,8 @@ proc evalTopK*(op: Op, inputs: openArray[Tensor], nOutputs: int): seq[Tensor] =
   let inner = prodInts(x.shape[axis + 1 ..< rank])
   var outShape = x.shape
   outShape[axis] = K
-  var vals = newTensorUninit(x.dtype, outShape)
-  var idxs = newTensorUninit(dtI64, outShape)
+  var vals = newTensorRaw(x.dtype, outShape)
+  var idxs = newTensorRaw(dtI64, outShape)
   let largest = op.largest
   withNumericType(x.dtype):
     let xp = cast[ptr UncheckedArray[Elem]](addr x.data[0])
@@ -285,7 +285,7 @@ proc evalQuantizeLinear*(op: Op, inputs: openArray[Tensor]): Tensor =
   let inner = if axis < rank: prodInts(x.shape[axis + 1 ..< rank]) else: 1
   let axisDim = if axis < rank: x.shape[axis] else: 1
   let xf = x.toFloats()
-  result = newTensorUninit(outDt, x.shape)
+  result = newTensorRaw(outDt, x.shape)
   let osz = dtypeSize(outDt)
   let n = x.numel
   for i in 0..<n:
@@ -312,7 +312,7 @@ proc evalDequantizeLinear*(op: Op, inputs: openArray[Tensor]): Tensor =
         "DequantizeLinear: scale size mismatch")
   let inner = if axis < rank: prodInts(x.shape[axis + 1 ..< rank]) else: 1
   let axisDim = if axis < rank: x.shape[axis] else: 1
-  result = newTensorUninit(outDt, x.shape)
+  result = newTensorRaw(outDt, x.shape)
   let osz = dtypeSize(outDt)
   let n = x.numel
   let xdt = x.dtype
