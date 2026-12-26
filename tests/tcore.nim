@@ -262,4 +262,118 @@ block:
   doAssert d1 == d2
   doAssert d1.symbols == @["T"]
 
+# --- hand-written ONNX protobuf reader edge cases ---------------------------
+import tract/onnx_proto
+
+block:
+  proc addVarint(s: var string, v: uint64) =
+    var u = v
+    while true:
+      var b = uint8(u and 0x7F'u64)
+      u = u shr 7
+      if u != 0: b = b or 0x80'u8
+      s.add char(b)
+      if u == 0: break
+
+  proc addTag(s: var string, field, wire: int) =
+    addVarint(s, uint64((field shl 3) or wire))
+
+  proc addBytes(s: var string, field: int, payload: string) =
+    addTag(s, field, 2)
+    addVarint(s, uint64(payload.len))
+    s.add payload
+
+  proc f32LeBytes(vals: openArray[float32]): string =
+    for v in vals:
+      let u = cast[uint32](v)
+      for i in 0..<4:
+        result.add char((u shr (8 * i)) and 0xFF'u32)
+
+  proc f64LeBytes(vals: openArray[float64]): string =
+    for v in vals:
+      let u = cast[uint64](v)
+      for i in 0..<8:
+        result.add char((u shr (8 * i)) and 0xFF'u64)
+
+  proc asBytes(s: string): seq[byte] =
+    result = newSeq[byte](s.len)
+    for i, c in s: result[i] = byte(c)
+
+  var t1 = ""
+  t1.addTag(1, 2); t1.addVarint(1); t1.addVarint(3)  # packed dims segment [3]
+  t1.addTag(1, 0); t1.addVarint(1)                  # unpacked dim [1] -> [3, 1]
+  t1.addTag(2, 0); t1.addVarint(1)                  # dataType FLOAT
+  t1.addBytes(4, f32LeBytes([1.5'f32, 2.5'f32]))     # two packed segments
+  t1.addBytes(4, f32LeBytes([-4.0'f32]))
+  t1.addBytes(8, "w_multi")
+
+  var t2 = ""
+  t2.addBytes(1, "\x01\x02")                        # dims [2] as varints [1, 2] -> numel 2
+  t2.addTag(2, 0); t2.addVarint(1)
+  t2.addTag(4, 5); t2.add f32LeBytes([7.0'f32])      # unpacked float_data (wire 5)
+  t2.addTag(4, 5); t2.add f32LeBytes([-8.0'f32])
+  t2.addBytes(8, "w_unpacked")
+
+  var t3 = ""
+  t3.addBytes(1, "\x02")                            # dims [2]
+  t3.addTag(2, 0); t3.addVarint(11)                 # DOUBLE
+  t3.addBytes(10, f64LeBytes([1.25'f64, -2.5'f64]))
+  t3.addBytes(8, "w_double")
+
+  var t4 = ""
+  t4.addBytes(1, "\x02")
+  t4.addTag(2, 0); t4.addVarint(2)                  # UINT8
+  t4.addBytes(9, "\x41\x42")                        # raw_data bytes
+  t4.addBytes(8, "w_raw")
+
+  var graph = ""
+  for t in [t1, t2, t3, t4]:
+    graph.addBytes(5, t)
+  var model = ""
+  model.addTag(1, 0); model.addVarint(8)
+  model.addBytes(7, graph)
+
+  let parsed = parseOnnxModel(model)
+  doAssert parsed.irVersion == 8
+  doAssert parsed.graph.initializers.len == 4
+  let (n0, w0) = parsed.graph.initializers[0]
+  doAssert n0 == "w_multi" and w0.dtype == dtF32 and w0.shape == @[3, 1]
+  doAssert w0.data == asBytes(f32LeBytes([1.5'f32, 2.5'f32, -4.0'f32]))
+  let (n1, w1) = parsed.graph.initializers[1]
+  doAssert n1 == "w_unpacked" and w1.shape == @[1, 2]
+  doAssert w1.data == asBytes(f32LeBytes([7.0'f32, -8.0'f32]))
+  let (n2, w2) = parsed.graph.initializers[2]
+  doAssert n2 == "w_double" and w2.dtype == dtF64
+  doAssert w2.data == asBytes(f64LeBytes([1.25'f64, -2.5'f64]))
+  let (n3, w3) = parsed.graph.initializers[3]
+  doAssert n3 == "w_raw" and w3.dtype == dtU8 and w3.data == asBytes("\x41\x42")
+
+  expectError("empty model buffer"):
+    discard parseOnnxModel("")
+
+  proc modelWithTensor(t: string): string =
+    var g = ""
+    g.addBytes(5, t)
+    result = ""
+    result.addBytes(7, g)
+
+  expectError("packed float_data length not a multiple of 4"):
+    var bad = ""
+    bad.addBytes(1, "\x01")
+    bad.addTag(2, 0); bad.addVarint(1)
+    bad.addBytes(4, "12345")
+    discard parseOnnxModel(modelWithTensor(bad))
+
+  expectError("packed double_data length not a multiple of 8"):
+    var bad = ""
+    bad.addBytes(1, "\x01")
+    bad.addTag(2, 0); bad.addVarint(11)
+    bad.addBytes(10, "1234567")
+    discard parseOnnxModel(modelWithTensor(bad))
+
+  expectError("packed dims varint overrunning packed segment"):
+    var bad = ""
+    bad.addBytes(1, "\x80")  # continuation bit set at end of packed segment
+    discard parseOnnxModel(modelWithTensor(bad))
+
 echo "core tests passed"

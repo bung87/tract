@@ -4,7 +4,7 @@ import errors, dtype, dim, tensor
 
 type
   PReader = object
-    data: ref string
+    data: ptr UncheckedArray[char]
     pos: int
     limit: int
 
@@ -66,14 +66,20 @@ proc readVarint(r: var PReader): uint64 =
 
 proc readFixed32(r: var PReader): uint32 =
   if r.pos + 4 > r.limit: tractError("onnx: truncated fixed32")
-  for i in 0..<4:
-    result = result or (uint32(ord(r.data[r.pos + i])) shl (8 * i))
+  when defined(littleEndian):
+    copyMem(addr result, unsafeAddr r.data[r.pos], 4)
+  else:
+    for i in 0..<4:
+      result = result or (uint32(ord(r.data[r.pos + i])) shl (8 * i))
   inc r.pos, 4
 
 proc readFixed64(r: var PReader): uint64 =
   if r.pos + 8 > r.limit: tractError("onnx: truncated fixed64")
-  for i in 0..<8:
-    result = result or (uint64(ord(r.data[r.pos + i])) shl (8 * i))
+  when defined(littleEndian):
+    copyMem(addr result, unsafeAddr r.data[r.pos], 8)
+  else:
+    for i in 0..<8:
+      result = result or (uint64(ord(r.data[r.pos + i])) shl (8 * i))
   inc r.pos, 8
 
 proc readLen(r: var PReader): int =
@@ -83,7 +89,8 @@ proc readLen(r: var PReader): int =
 
 proc readString(r: var PReader): string =
   let l = readLen(r)
-  result = r.data[r.pos ..< r.pos + l]
+  result = newString(l)
+  if l > 0: copyMem(addr result[0], unsafeAddr r.data[r.pos], l)
   inc r.pos, l
 
 proc subReader(r: var PReader): PReader =
@@ -108,11 +115,23 @@ proc skipField(r: var PReader, wire: int) =
 proc asInt32(u: uint64): int32 =
   cast[int32](uint32(u and 0xFFFFFFFF'u64))
 
+proc countVarints(data: ptr UncheckedArray[char], first, stop: int): int =
+  for i in first ..< stop:
+    if (ord(data[i]) and 0x80) == 0: inc result
+
 proc readPackedInt64(r: var PReader, wire: int, acc: var seq[int64]) =
   if wire == 2:
-    var sr = subReader(r)
+    let l = readLen(r)
+    var sr = r
+    sr.limit = r.pos + l
+    inc r.pos, l
+    let oldLen = acc.len
+    acc.setLen(oldLen + countVarints(sr.data, sr.pos, sr.limit))
+    var idx = oldLen
     while sr.pos < sr.limit:
-      acc.add cast[int64](readVarint(sr))
+      let v = cast[int64](readVarint(sr))
+      acc[idx] = v
+      inc idx
   elif wire == 0:
     acc.add cast[int64](readVarint(r))
   else:
@@ -120,9 +139,17 @@ proc readPackedInt64(r: var PReader, wire: int, acc: var seq[int64]) =
 
 proc readPackedInt32(r: var PReader, wire: int, acc: var seq[int32]) =
   if wire == 2:
-    var sr = subReader(r)
+    let l = readLen(r)
+    var sr = r
+    sr.limit = r.pos + l
+    inc r.pos, l
+    let oldLen = acc.len
+    acc.setLen(oldLen + countVarints(sr.data, sr.pos, sr.limit))
+    var idx = oldLen
     while sr.pos < sr.limit:
-      acc.add asInt32(readVarint(sr))
+      let v = asInt32(readVarint(sr))
+      acc[idx] = v
+      inc idx
   elif wire == 0:
     acc.add asInt32(readVarint(r))
   else:
@@ -130,9 +157,17 @@ proc readPackedInt32(r: var PReader, wire: int, acc: var seq[int32]) =
 
 proc readPackedUint64(r: var PReader, wire: int, acc: var seq[uint64]) =
   if wire == 2:
-    var sr = subReader(r)
+    let l = readLen(r)
+    var sr = r
+    sr.limit = r.pos + l
+    inc r.pos, l
+    let oldLen = acc.len
+    acc.setLen(oldLen + countVarints(sr.data, sr.pos, sr.limit))
+    var idx = oldLen
     while sr.pos < sr.limit:
-      acc.add readVarint(sr)
+      let v = readVarint(sr)
+      acc[idx] = v
+      inc idx
   elif wire == 0:
     acc.add readVarint(r)
   else:
@@ -140,9 +175,21 @@ proc readPackedUint64(r: var PReader, wire: int, acc: var seq[uint64]) =
 
 proc readPackedFloat(r: var PReader, wire: int, acc: var seq[float32]) =
   if wire == 2:
-    var sr = subReader(r)
-    while sr.pos < sr.limit:
-      acc.add cast[float32](readFixed32(sr))
+    let l = readLen(r)
+    if (l and 3) != 0: tractError("onnx: malformed packed float32 length")
+    let n = l div 4
+    let oldLen = acc.len
+    acc.setLen(oldLen + n)
+    when defined(littleEndian):
+      if n > 0:
+        copyMem(addr acc[oldLen], unsafeAddr r.data[r.pos], n * 4)
+      inc r.pos, l
+    else:
+      var sr = r
+      sr.limit = r.pos + l
+      inc r.pos, l
+      for i in 0..<n:
+        acc[oldLen + i] = cast[float32](readFixed32(sr))
   elif wire == 5:
     acc.add cast[float32](readFixed32(r))
   else:
@@ -150,9 +197,21 @@ proc readPackedFloat(r: var PReader, wire: int, acc: var seq[float32]) =
 
 proc readPackedDouble(r: var PReader, wire: int, acc: var seq[float64]) =
   if wire == 2:
-    var sr = subReader(r)
-    while sr.pos < sr.limit:
-      acc.add cast[float64](readFixed64(sr))
+    let l = readLen(r)
+    if (l and 7) != 0: tractError("onnx: malformed packed float64 length")
+    let n = l div 8
+    let oldLen = acc.len
+    acc.setLen(oldLen + n)
+    when defined(littleEndian):
+      if n > 0:
+        copyMem(addr acc[oldLen], unsafeAddr r.data[r.pos], n * 8)
+      inc r.pos, l
+    else:
+      var sr = r
+      sr.limit = r.pos + l
+      inc r.pos, l
+      for i in 0..<n:
+        acc[oldLen + i] = cast[float64](readFixed64(sr))
   elif wire == 1:
     acc.add cast[float64](readFixed64(r))
   else:
@@ -276,27 +335,39 @@ proc rawTensorToTensor(raw: RawTensor, baseDir: string): Tensor =
   of 1:
     if raw.floatData.len > 0:
       check(raw.floatData.len == n, "onnx: FLOAT tensor value count mismatch")
-      let p = cast[ptr UncheckedArray[float32]](addr result.data[0])
-      for i in 0..<n: p[i] = raw.floatData[i]
+      when defined(littleEndian):
+        copyMem(addr result.data[0], unsafeAddr raw.floatData[0], n * esz)
+      else:
+        let p = cast[ptr UncheckedArray[float32]](addr result.data[0])
+        for i in 0..<n: p[i] = raw.floatData[i]
       return
     elif raw.hasRaw: return
   of 11:
     if raw.doubleData.len > 0:
       check(raw.doubleData.len == n, "onnx: DOUBLE tensor value count mismatch")
-      let p = cast[ptr UncheckedArray[float64]](addr result.data[0])
-      for i in 0..<n: p[i] = raw.doubleData[i]
+      when defined(littleEndian):
+        copyMem(addr result.data[0], unsafeAddr raw.doubleData[0], n * esz)
+      else:
+        let p = cast[ptr UncheckedArray[float64]](addr result.data[0])
+        for i in 0..<n: p[i] = raw.doubleData[i]
       return
   of 7:
     if raw.int64Data.len > 0:
       check(raw.int64Data.len == n, "onnx: INT64 tensor value count mismatch")
-      let p = cast[ptr UncheckedArray[int64]](addr result.data[0])
-      for i in 0..<n: p[i] = raw.int64Data[i]
+      when defined(littleEndian):
+        copyMem(addr result.data[0], unsafeAddr raw.int64Data[0], n * esz)
+      else:
+        let p = cast[ptr UncheckedArray[int64]](addr result.data[0])
+        for i in 0..<n: p[i] = raw.int64Data[i]
       return
   of 6:
     if raw.int32Data.len > 0:
       check(raw.int32Data.len == n, "onnx: INT32 tensor value count mismatch")
-      let p = cast[ptr UncheckedArray[int32]](addr result.data[0])
-      for i in 0..<n: p[i] = raw.int32Data[i]
+      when defined(littleEndian):
+        copyMem(addr result.data[0], unsafeAddr raw.int32Data[0], n * esz)
+      else:
+        let p = cast[ptr UncheckedArray[int32]](addr result.data[0])
+        for i in 0..<n: p[i] = raw.int32Data[i]
       return
   of 2, 3, 9:
     if raw.int32Data.len == 0: return
@@ -320,8 +391,11 @@ proc rawTensorToTensor(raw: RawTensor, baseDir: string): Tensor =
   of 13:
     if raw.uint64Data.len == 0: return
     check(raw.uint64Data.len == n, "onnx: UINT64 tensor value count mismatch")
-    let p = cast[ptr UncheckedArray[uint64]](addr result.data[0])
-    for i in 0..<n: p[i] = raw.uint64Data[i]
+    when defined(littleEndian):
+      copyMem(addr result.data[0], unsafeAddr raw.uint64Data[0], n * esz)
+    else:
+      let p = cast[ptr UncheckedArray[uint64]](addr result.data[0])
+      for i in 0..<n: p[i] = raw.uint64Data[i]
     return
   else:
     tractError("onnx: unsupported tensor data type " & $raw.dataType)
@@ -539,9 +613,9 @@ proc parseOnnxModel*(data: string, baseDir = ""): OnnxModel =
   result.opsetVersion = 1
   result.opsetDomain = ""
   var graphPresent = false
-  let sharedData = new(string)
-  sharedData[] = data
-  var r = PReader(data: sharedData, pos: 0, limit: data.len)
+  var r = PReader(pos: 0, limit: data.len)
+  if data.len > 0:
+    r.data = cast[ptr UncheckedArray[char]](unsafeAddr data[0])
   while r.pos < r.limit:
     let (field, wire) = readTag(r)
     case field
