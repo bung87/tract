@@ -486,8 +486,11 @@ proc conv1x1Kernel[T](xp, wp, bp, outp, sp: ptr UncheckedArray[T],
   var handled = false
   when defined(macosx) and not defined(tractNoAmx):
     when T is float32:
-      amx1x1Dispatch(xp, wp, bp, outp, sp, N, IC, OC, HW, act, add, lo, hi)
-      handled = true
+      # Narrow-IC 1x1 convs run faster on the fused 4x16 NEON kernel than on
+      # AMX cblas_sgemm plus its separate epilogue pass.
+      if not (IC <= 32 and HW >= 256):
+        amx1x1Dispatch(xp, wp, bp, outp, sp, N, IC, OC, HW, act, add, lo, hi)
+        handled = true
   else:
     when defined(posix) and not defined(tractNoConvBlas) and not defined(tractNoBlas):
       when T is float32:

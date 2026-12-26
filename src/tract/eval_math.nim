@@ -117,38 +117,6 @@ proc roundHalfEven*(x: float64): float64 =
   let fi = int64(f)
   if (fi and 1'i64) == 0: f else: f + 1.0
 
-const
-  ErfChebLen = 21
-  ErfChebDomain = 4.5'f32
-  ErfChebScale = (2.0'f32 / 4.5'f32)
-
-const ErfChebCoeffs: array[ErfChebLen, float32] = [
-  0.7861347198486328'f32, 0.3786073923110962'f32, -0.2588297724723816'f32,
-  0.12884533405303955'f32, -0.03756725415587425'f32, -0.0031053924467414618'f32,
-  0.00995572004467249'f32, -0.005005691200494766'f32, 0.0006640618667006493'f32,
-  0.0006156421732157469'f32, -0.00039760032086633146'f32, 6.437626871047541e-05'f32,
-  3.824239320238121e-05'f32, -2.404298538749572e-05'f32, 2.8778717933164444e-06'f32,
-  2.3703512397332815e-06'f32, -1.120924025599379e-06'f32, 3.3831586421229076e-08'f32,
-  1.2564960627514665e-07'f32, -3.7643172134949054e-08'f32, -4.299071765245799e-09'f32
-]
-
-proc erfF32Fast(x: float32): float32 {.inline.} =
-  ## Chebyshev interpolation of erf on [0, 4.5] (domain-scaled to [-1, 1]) in
-  ## Clenshaw form: max abs error < 3e-7 over R, pure float32 FMAs and blends
-  ## so LLVM vectorizes without fast-math or external SIMD dependencies.
-  if x != x: return x
-  let ax = abs(x)
-  let t = (if ax < ErfChebDomain: ax else: ErfChebDomain) * ErfChebScale - 1.0'f32
-  var b1 = 0.0'f32
-  var b2 = 0.0'f32
-  for k in countdown(ErfChebLen - 1, 1):
-    let b0 = (2.0'f32 * t * b1 - b2) + ErfChebCoeffs[k]
-    b2 = b1
-    b1 = b0
-  let res = (t * b1 - b2) + ErfChebCoeffs[0]
-  let sat = if x > 0.0'f32: 1.0'f32 else: -1.0'f32
-  result = (if ax > ErfChebDomain: sat else: copysign(res, x))
-
 proc expF32Fast(x: float32): float32 {.inline.} =
   ## Degree-6 polynomial exp on [-87.33654, 88.72283] with range reduction to
   ## [-ln(2)/2, ln(2)/2] and exponent construction via IEEE bit shift.
@@ -167,6 +135,32 @@ proc expF32Fast(x: float32): float32 {.inline.} =
   y = y * r + 1.0'f32
   let bits = (int32(fx) + 127) shl 23
   y * cast[float32](bits)
+
+const
+  ErfApproxP = 0.3275911'f32
+  ErfApproxA1 = 0.254829592'f32
+  ErfApproxA2 = -0.284496736'f32
+  ErfApproxA3 = 1.421413741'f32
+  ErfApproxA4 = -1.453152027'f32
+  ErfApproxA5 = 1.061405429'f32
+  InvSqrt2F32 = 0.7071067811865475244'f32
+
+proc erfF32Fast(x: float32): float32 {.inline.} =
+  ## Abramowitz-Stegun 7.1.26 evaluated with expF32Fast: max abs error ~5.2e-7
+  ## over R, degree-5 Horner plus exp so LLVM vectorizes the elementwise loop.
+  let ax = abs(x)
+  let t = 1.0'f32 / (1.0'f32 + ErfApproxP * ax)
+  let y = 1.0'f32 - t * (ErfApproxA1 + t * (ErfApproxA2 + t * (ErfApproxA3 +
+    t * (ErfApproxA4 + t * ErfApproxA5)))) * expF32Fast(-ax * ax)
+  result = copysign(y, x)
+  if x != x: result = x
+
+proc tanhF32Fast(x: float32): float32 {.inline.} =
+  ## Vectorizable float32 tanh from expF32Fast on [-20, 20]; max abs error ~9e-8.
+  let ax = min(abs(x), 20.0'f32)
+  let e = expF32Fast(-2.0'f32 * ax)
+  result = copysign((1.0'f32 - e) / (1.0'f32 + e), x)
+  if x != x: result = x
 
 proc unaryFloatRange[T: SomeFloat](kind: OpKind,
                                   ap, dp: ptr UncheckedArray[T],
@@ -212,6 +206,10 @@ proc unaryFloatRange[T: SomeFloat](kind: OpKind,
     if kind == okErf:
       for i in i0..<i1:
         dp[i] = erfF32Fast(ap[i])
+      return
+    if kind == okTanh:
+      for i in i0..<i1:
+        dp[i] = tanhF32Fast(ap[i])
       return
   for i in i0..<i1:
     let x = float64(ap[i])
@@ -289,16 +287,22 @@ proc unaryFloatKernel[T: SomeFloat](kind: OpKind, a, outT: Tensor,
 # Gelu has two variants (erf and tanh approximation); handled separately to
 # keep the main loop above branch-light.
 proc geluExactF32Val(x: float32): float32 {.inline.} =
-  0.5'f32 * x * (1.0'f32 + erfF32Fast(x * (1.0'f32 / sqrt(2.0'f32))))
+  0.5'f32 * x * (1.0'f32 + erfF32Fast(x * InvSqrt2F32))
 
 proc geluRange[T: SomeFloat](approximate: bool,
                              ap, dp: ptr UncheckedArray[T], i0, i1: int) =
-  let k = sqrt(2.0 / PI)
   if approximate:
-    for i in i0..<i1:
-      let x = float64(ap[i])
-      let z = 0.5 * x * (1.0 + tanh(k * (x + 0.044715 * x * x * x)))
-      dp[i] = T(z)
+    when T is float32:
+      let k = float32(sqrt(2.0 / PI))
+      for i in i0..<i1:
+        let x = ap[i]
+        dp[i] = 0.5'f32 * x * (1.0'f32 + tanhF32Fast(k * (x + 0.044715'f32 * x * x * x)))
+    else:
+      let k = sqrt(2.0 / PI)
+      for i in i0..<i1:
+        let x = float64(ap[i])
+        let z = 0.5 * x * (1.0 + tanh(k * (x + 0.044715 * x * x * x)))
+        dp[i] = T(z)
   else:
     when T is float32:
       for i in i0..<i1:
@@ -876,6 +880,68 @@ type StridedSoftmaxJob[T] = object
 proc softmaxStridedBand[T: SomeFloat](j: ptr StridedSoftmaxJob[T], o0, o1: int) =
   let inner = j.inner
   let axisDim = j.axisDim
+  when T is float32:
+    # Process 4 inner lanes together so loads, expF32Fast and stores vectorize
+    # along contiguous memory instead of striding scalar exp calls.
+    let ap = j.ap
+    let dp = j.dp
+    let isLog = j.isLog
+    for o in o0 ..< o1:
+      let oBase = o * axisDim * inner
+      var jj = 0
+      while jj + 4 <= inner:
+        let rb = oBase + jj
+        var mx: array[4, float32] = [float32(-Inf), float32(-Inf), float32(-Inf), float32(-Inf)]
+        for k in 0 ..< axisDim:
+          let b = rb + k * inner
+          for u in 0 ..< 4:
+            let v = ap[b + u]
+            if v > mx[u] or v != v: mx[u] = v
+        var s: array[4, float32] = [0.0'f32, 0.0'f32, 0.0'f32, 0.0'f32]
+        for k in 0 ..< axisDim:
+          let b = rb + k * inner
+          for u in 0 ..< 4:
+            let e = expF32Fast(ap[b + u] - mx[u])
+            dp[b + u] = e
+            s[u] += e
+        if isLog:
+          var lsum: array[4, float32]
+          for u in 0 ..< 4: lsum[u] = float32(ln(float64(s[u])))
+          for k in 0 ..< axisDim:
+            let b = rb + k * inner
+            for u in 0 ..< 4:
+              dp[b + u] = ap[b + u] - mx[u] - lsum[u]
+        else:
+          var invS: array[4, float32]
+          for u in 0 ..< 4: invS[u] = float32(1.0 / float64(s[u]))
+          for k in 0 ..< axisDim:
+            let b = rb + k * inner
+            for u in 0 ..< 4:
+              dp[b + u] = dp[b + u] * invS[u]
+        jj += 4
+      while jj < inner:
+        let rowBase = oBase + jj
+        var mx = -Inf
+        for k in 0 ..< axisDim:
+          let v = float64(ap[rowBase + k * inner])
+          if v > mx or v != v: mx = v
+        var sum = 0.0
+        for k in 0 ..< axisDim:
+          let e = exp(float64(ap[rowBase + k * inner]) - mx)
+          dp[rowBase + k * inner] = float32(e)
+          sum += e
+        if isLog:
+          let lsum = ln(sum)
+          for k in 0 ..< axisDim:
+            let idx = rowBase + k * inner
+            dp[idx] = float32(float64(ap[idx]) - mx - lsum)
+        else:
+          let invSum = 1.0 / sum
+          for k in 0 ..< axisDim:
+            let idx = rowBase + k * inner
+            dp[idx] = float32(float64(dp[idx]) * invSum)
+        inc jj
+    return
   for o in o0 ..< o1:
     let oBase = o * axisDim * inner
     for jj in 0 ..< inner:
