@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+## 0.5.2 - 2026-12-27
+
+- Performance: faster hand-written ONNX protobuf reader in
+  `src/tract/onnx_proto.nim` (`parseOnnxModel` on the 14 MB MobileNetV2 model
+  drops from ~15.5 ms to ~4 ms warm, and `onnx().load` from ~17 ms to ~6 ms on
+  macOS arm64; zero external dependencies retained):
+  - Packed `float`/`double` fields (where most ONNX initializers store weights)
+    now pre-size the `seq` once and `copyMem` on little-endian hosts instead of
+    byte-by-byte shifting in `readFixed32`/`readFixed64` plus per-element
+    `seq.add`. Packed byte lengths that are not a multiple of 4/8 raise a
+    `TractError`.
+  - Packed varint fields (`int32`/`int64`/`uint64`, e.g. tensor dims) count
+    elements up front and allocate once, still validating varints against the
+    packed segment boundary.
+  - `PReader` borrows the model buffer in place instead of copying the entire
+    input into a `ref string`; `readString` uses `newString` + `copyMem` and
+    typed `float`/`double`/`int` tensor conversions use `copyMem` on
+    little-endian targets.
+
 ## 0.5.1 - 2026-12-26
 
 - Hotfix: fix Linux build failure under `-Werror=incompatible-pointer-types`
