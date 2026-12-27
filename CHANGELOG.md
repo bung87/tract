@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 0.6.1 - 2026-12-27
+
+- Hotfix: restore `initLock(gInitLock)` on the worker-pool configuration lock.
+  Omitting it made `setThreadCount` crash with SIGSEGV on Windows, where
+  `std/locks.Lock` requires explicit initialization (zero-initialized
+  `pthread_mutex_t` masked the omission on POSIX platforms).
+
 ## 0.6.0 - 2026-12-27
 
 - Worker pool supports overlapping parallel regions from multiple host
