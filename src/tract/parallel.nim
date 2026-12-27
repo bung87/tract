@@ -24,6 +24,8 @@
 ## pools block cleanly.
 import std/[locks, typedthreads, cpuinfo, os, strutils, exitprocs, atomics]
 
+const tractDefaultThreads {.intdefine.}: int = 0
+
 type
   ChunkProc* = proc (arg: pointer, chunk, nChunks: int) {.nimcall, gcsafe.}
   RangeProc* = proc (arg: pointer, lo, hi: int) {.nimcall, gcsafe.}
@@ -181,6 +183,8 @@ static int tractLinuxCgroupCpuQuota(void) {
     if gRequested > 0: result = gRequested
     else:
       result = readEnvThreads()
+      if result == 0 and tractDefaultThreads > 0:
+        result = tractDefaultThreads
       if result == 0:
         result = performanceCoreCount()
       when defined(linux):

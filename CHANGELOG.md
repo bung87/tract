@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 0.7.0 - 2026-12-27
+
+- Add compile-time `-d:tractDefaultThreads=N` option setting the default thread
+  count when neither `setThreadCount` nor `TRACT_THREADS` is set (runtime
+  `setThreadCount` and `TRACT_THREADS` env var still take precedence; default
+  behavior unchanged when the flag is not passed).
+
 ## 0.6.1 - 2026-12-27
 
 - Hotfix: restore `initLock(gInitLock)` on the worker-pool configuration lock.

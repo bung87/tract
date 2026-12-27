@@ -51,7 +51,7 @@ To use it from another project, add it as a dependency in your `.nimble` file
 (or run `nimble develop` inside a checkout):
 
 ```nim
-requires "tract >= 0.6.1"
+requires "tract >= 0.7.0"
 ```
 
 ## Quick start
@@ -168,18 +168,27 @@ input-based forms are handled by the importer.
 ### Runtime threading
 
 `setThreadCount(n)` or the `TRACT_THREADS` environment variable configures the
-worker thread count. By default the worker pool uses the performance cores on
-Apple Silicon. On Linux the default also respects container cgroup CPU quotas
-(cgroup v2 `cpu.max` and v1 `cfs_quota_us`/`cfs_period_us`) and `sched_getaffinity`
-CPU masks; elsewhere it uses the detected processor count. Pools of 32+ threads
-use a shorter idle spin before sleeping to limit hyperthread-sibling contention.
-Multiple host threads may run separate `Model` instances concurrently;
+worker thread count (must be set before the pool starts to change the number of
+worker threads created; `setThreadCount` after startup still caps per-job worker
+participation). Precedence is `setThreadCount` > `TRACT_THREADS` env var >
+`-d:tractDefaultThreads` > auto-detected default. By default the worker pool uses
+the performance cores on Apple Silicon. On Linux the default also respects
+container cgroup CPU quotas (cgroup v2 `cpu.max` and v1 `cfs_quota_us`/`cfs_period_us`)
+and `sched_getaffinity` CPU masks; elsewhere it uses the detected processor count.
+Pools of 32+ threads use a shorter idle spin before sleeping to limit
+hyperthread-sibling contention. Multiple host threads may run separate `Model` instances concurrently;
 each parallel region publishes an independent job to the shared pool and
 participating workers claim chunks dynamically from open jobs, so concurrent
 sessions overlap instead of serializing on a global dispatch lock. Callbacks
 must not call `parallelFor` recursively. Under the default ORC memory manager
 (refcounts are not atomic), each `Model`/`Runnable`'s `Tensor` references must
 stay on one thread unless built with `--mm:atomicArc`.
+
+Compile-time thread count option (default behavior unchanged when omitted):
+
+- `-d:tractDefaultThreads=N` (`N >= 1`) sets the default thread count when neither
+  `setThreadCount` nor `TRACT_THREADS` was provided. `TRACT_THREADS` and
+  `setThreadCount` still take precedence.
 
 ### Performance
 
