@@ -1,10 +1,9 @@
 # Package
-version       = "0.5.3"
+version       = "0.5.4"
 author        = "bung87"
 description   = "Nim port of tract: a tiny, no-nonsense, self-contained neural network inference engine (ONNX)"
 license       = "MIT or Apache-2.0"
 srcDir        = "src"
-bin           = @["tract"]
 skipDirs      = @["tests", "examples", "tools", ".github", ".workbuddy", ".nimcache"]
 
 # Dependencies

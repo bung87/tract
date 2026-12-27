@@ -22,7 +22,7 @@ dependencies** — only the Nim standard library.
 
 - Nim >= 2.0 (tested with Nim 2.2.12, macOS arm64; runs on Linux and Windows,
   where OpenBLAS is loaded dynamically when present)
-- Nimble (for `nimble build` / `nimble test`)
+- Nimble (for `nimble test`)
 
 ## Install / use as a Nimble package
 
@@ -38,18 +38,20 @@ Or install the latest development version straight from GitHub:
 nimble install https://github.com/bung87/tract@#head
 ```
 
-From a checkout:
+From a checkout, run the tests with:
 
 ```sh
-nimble build          # builds the `tract` CLI
-nimble test           # runs the test suite
+nimble test
 ```
+
+tract is a library-only package: Nimble does not build or install an executable,
+and GitHub releases contain no prebuilt binaries.
 
 To use it from another project, add it as a dependency in your `.nimble` file
 (or run `nimble develop` inside a checkout):
 
 ```nim
-requires "tract >= 0.5.3"
+requires "tract >= 0.5.4"
 ```
 
 ## Quick start
@@ -112,8 +114,7 @@ let outputs = state.run(@[inputTensor])   # seq[Tensor]
   (shared intermediate nodes are kept whenever other consumers or graph
   outputs still reference them).
 - `runtime.nim` — `Runnable`, `State`, `Runtime`.
-- `src/tract.nim` — library entry point (re-exports the modules) and the
-  `tract` CLI.
+- `src/tract.nim` — library entry point (re-exports the modules).
 
 ### Supported ONNX operators
 
@@ -161,30 +162,14 @@ Both legacy attribute-based forms (for example opset 7/9/11 `Slice`, `Pad`,
 `Clip`, `Squeeze`, `Unsqueeze`, `Split`, `ReduceSum`, `TopK`) and newer
 input-based forms are handled by the importer.
 
-### CLI
+### Runtime threading
 
-```sh
-nimble build
-./tract info  tests/data/mobilenetv2-7.onnx
-./tract dump  tests/data/mobilenetv2-7.onnx [--optimize]
-./tract run   tests/data/mobilenetv2-7.onnx tests/data/grace_hopper_3_224_224.f32.raw \
-              --raw --fact 1,3,224,224,f32 --top 5 --output logits.npy
-./tract run   model.onnx input.npy -o output.npy
-./tract bench model.onnx input.npy --runs 20 --warmup 2
-```
-
-`run` and `bench` accept `.npy` inputs by default; `--raw` reads raw
-little-endian bytes whose shape/dtype come from the model input fact or
-`--fact`. Multiple inputs can be given with repeated `--input name=file.npy`.
-
-Global option `--threads N` selects the number of worker threads for any
-command (also configurable via the `TRACT_THREADS` environment variable or
-`setThreadCount` from Nim). By default the worker pool uses the performance
-cores on Apple Silicon. On Linux the default also respects container cgroup
-CPU quotas (cgroup v2 `cpu.max` and v1 `cfs_quota_us`/`cfs_period_us`) and
-`sched_getaffinity` CPU masks; elsewhere it uses the detected processor count.
-Pools of 32+ threads use a shorter idle spin before sleeping to limit
-hyperthread-sibling contention.
+`setThreadCount(n)` or the `TRACT_THREADS` environment variable configures the
+worker thread count. By default the worker pool uses the performance cores on
+Apple Silicon. On Linux the default also respects container cgroup CPU quotas
+(cgroup v2 `cpu.max` and v1 `cfs_quota_us`/`cfs_period_us`) and `sched_getaffinity`
+CPU masks; elsewhere it uses the detected processor count. Pools of 32+ threads
+use a shorter idle spin before sleeping to limit hyperthread-sibling contention.
 
 ### Performance
 
@@ -227,7 +212,7 @@ disables only the non-AMX BLAS convolution path.
 
 
 The CPU runtime is tuned for convolution-heavy vision models (build with
-`nimble build -d:release`):
+`-d:release`):
 
 - 1x1 convolutions use a 4x16 register-blocked tile kernel that compiles to
   NEON FMA instructions, K-unrolled 4x, with compile-time specialized epilogues
@@ -288,7 +273,7 @@ sessions; values below are medians of the five session mins / medians):
 
 Measurement notes:
 
-- tract: `tract bench <model> <grace_hopper.raw> --raw --runs 50 --warmup 10`
+- tract: local developer driver `tools/tract_cli.nim` with `bench <model> <grace_hopper.raw> --raw --runs 50 --warmup 10`
   (Nim 2.2.12 `-d:release` build; AMX is enabled by default on macOS). The
   default worker count uses performance cores only. Routing main-thread
   non-AMX convolutions to single-threaded Accelerate `cblas_sgemm` makes

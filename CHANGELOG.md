@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## 0.5.4 - 2026-12-27
+
+- Packaging: tract is now a library-only package. Removed the `bin` declaration
+  from `tract.nimble` and moved the legacy developer CLI out of the library entry
+  point into `tools/tract_cli.nim` (excluded from the Nimble package). CI and
+  GitHub Releases no longer build or publish executable artifacts. The optional
+  local script does not change the library API or add runtime dependencies.
+
 ## 0.5.3 - 2026-12-27
 
 - OpenBLAS thread management (`src/tract/sysblas.nim`):

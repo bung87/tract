@@ -40,18 +40,9 @@ jobs:
           nim-version: "stable"
           repo-token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build CLI
-        run: nimble build -y
-
       - name: Run tests
         shell: bash
         run: nimble test -y
-
-      - name: Smoke-test CLI
-        shell: bash
-        run: |
-          ./tract info tests/data/fixtures/conv.onnx
-          ./tract dump tests/data/fixtures/norm.onnx --optimize > /dev/null
 
   mobilenet:
     name: mobilenetv2 (ubuntu-latest)
