@@ -557,3 +557,67 @@ block:
         else:
           want.add -3.5
   checkClose(got.toFloats(), want, 0.0, "Pad negative and multi-axis")
+
+block:
+  # PRelu fast paths: scalar slope, single-axis channel block slope (serial and
+  # parallel sizes), general multi-axis broadcast fallback, and f64.
+  let savedNt = threadCount()
+  var xvals = newSeq[float32](1 * 8 * 128 * 128)
+  for i in 0 ..< xvals.len: xvals[i] = randVec(1, i + 7)[0] - 2.0'f32
+  let x4 = fromSlice[float32]([1, 8, 128, 128], xvals)
+  for slopeShape in [@[1], @[1, 8, 1, 1], @[1, 1, 128, 1]]:
+    var sv = randVec(shapeNumel(slopeShape), 322)
+    for i in 0 ..< sv.len: sv[i] = sv[i] - 2.0'f32
+    let s = fromSlice[float32](slopeShape, sv)
+    let shift = 4 - slopeShape.len
+    var want: seq[float64]
+    for i in 0 ..< xvals.len:
+      var rem = i
+      var coords: array[4, int]
+      for ax in countdown(3, 0):
+        coords[ax] = rem mod [1, 8, 128, 128][ax]
+        rem = rem div [1, 8, 128, 128][ax]
+      var bOff = 0
+      var bStride = 1
+      for ax in countdown(slopeShape.len - 1, 0):
+        if slopeShape[ax] != 1: bOff += coords[ax + shift] * bStride
+        bStride *= slopeShape[ax]
+      let x = float64(xvals[i])
+      let sl = float64(sv[bOff])
+      want.add (if x >= 0: x else: x * sl)
+    for nt in [1, 4]:
+      setThreadCount(nt)
+      let got = evalOp(newOp(okPRelu), [x4, s], 1)[0]
+      checkClose(got.toFloats(), want, 1e-6, "PRelu broadcast")
+  # Large channel-block case crossing parallel threshold (n >= 262_144).
+  var bx = newSeq[float32](262_144)
+  for i in 0 ..< bx.len: bx[i] = randVec(1, i + 99)[0] - 2.0'f32
+  let bigX = fromSlice[float32]([1, 16, 128, 128], bx)
+  var bs = randVec(16, 326)
+  for i in 0 ..< bs.len: bs[i] = bs[i] - 2.0'f32
+  let bigS = fromSlice[float32]([1, 16, 1, 1], bs)
+  setThreadCount(4)
+  let bigGot = evalOp(newOp(okPRelu), [bigX, bigS], 1)[0]
+  setThreadCount(1)
+  let bigRef = evalOp(newOp(okPRelu), [bigX, bigS], 1)[0]
+  doAssert bigGot.toFloats() == bigRef.toFloats()
+  setThreadCount(savedNt)
+  # General multi-axis slope broadcast fallback.
+  var gxRaw = randVec(24, 327)
+  for i in 0 ..< gxRaw.len: gxRaw[i] = gxRaw[i] - 2.0'f32
+  let gx = fromSlice[float32]([2, 3, 4], gxRaw)
+  let gs = fromSlice[float32]([3, 1], @[0.25'f32, -0.5'f32, 2.0'f32])
+  let gGot = evalOp(newOp(okPRelu), [gx, gs], 1)[0]
+  let gxv = gx.toFloats()
+  let gsv = gs.toFloats()
+  var gWant: seq[float64]
+  for n in 0 ..< 2:
+    for c in 0 ..< 3:
+      for k in 0 ..< 4:
+        let x = gxv[(n * 3 + c) * 4 + k]
+        let sl = gsv[c]
+        gWant.add (if x >= 0: x else: x * sl)
+  checkClose(gGot.toFloats(), gWant, 1e-6, "PRelu general broadcast")
+  let fx = fromSlice[float64]([2, 3], @[1.0, -2.0, 0.0, -0.5, 3.0, -4.0])
+  let fg = evalOp(newOp(okPRelu), [fx, scalar(0.5'f64)], 1)[0]
+  checkClose(fg.toFloats(), @[1.0, -1.0, 0.0, -0.25, 3.0, -2.0], 1e-12, "PRelu f64")

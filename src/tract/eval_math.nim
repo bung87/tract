@@ -517,6 +517,17 @@ proc evalClip*(op: Op, inputs: openArray[Tensor], dst: Tensor = nil): Tensor =
 # Binary arithmetic
 # ---------------------------------------------------------------------------
 
+proc preluVal[T](x, s: T): T {.inline.} =
+  when T is float32:
+    # Branchless sign-bit select: keeps positive bits exact and avoids branch
+    # misprediction / non-vectorized branches on mixed-sign activations.
+    let xb = cast[uint32](x)
+    let m = 0'u32 - (xb shr 31)
+    let xsb = cast[uint32](x * s)
+    cast[float32]((xsb and m) or (xb and (not m)))
+  else:
+    (if x >= T(0): x else: x * s)
+
 proc arithVal[T](kind: OpKind, x, y: T, fmodAttr: bool): T {.inline.} =
   when T is bool:
     case kind
@@ -537,7 +548,7 @@ proc arithVal[T](kind: OpKind, x, y: T, fmodAttr: bool): T {.inline.} =
       let fx = float64(x)
       let fy = float64(y)
       T(fx - trunc(fx / fy) * fy)
-    of okPRelu: (if x >= T(0): x else: x * y)
+    of okPRelu: preluVal(x, y)
     else: x
   else:
     case kind
@@ -637,8 +648,7 @@ template arithChunkBody[T](j: ptr ArithChunkJob[T], i0, i1: int) {.dirty.} =
       return
     of okPRelu:
       for i in i0..<i1:
-        let x = ap[i]
-        dp[i] = (if x >= T(0): x else: x * bp[i])
+        dp[i] = preluVal(ap[i], bp[i])
       return
     else:
       discard
@@ -799,28 +809,66 @@ type
     ap, bp, dp: ptr UncheckedArray[T]
     nBlocks, blockSize, bLen: int
 
-proc preluScalarChunk[T](arg: pointer, chunk, nChunks: int) {.nimcall, gcsafe.} =
-  let j = cast[ptr PreluScalarJob[T]](arg)
-  let i0 = (chunk * j.n) div nChunks
-  let i1 = ((chunk + 1) * j.n) div nChunks
+template preluScalarBody[T](j: ptr PreluScalarJob[T], i0, i1: int) {.dirty.} =
+  let ap = j.ap
+  let dp = j.dp
   let s = j.bp[0]
   for i in i0 ..< i1:
-    let x = j.ap[i]
-    j.dp[i] = (if x >= T(0): x else: x * s)
+    dp[i] = preluVal(ap[i], s)
+
+proc preluScalarBase[T](arg: pointer, chunk, nChunks: int) {.nimcall, gcsafe.} =
+  let j = cast[ptr PreluScalarJob[T]](arg)
+  preluScalarBody[T](j, (chunk * j.n) div nChunks, ((chunk + 1) * j.n) div nChunks)
+
+when x86TargetSupported:
+  proc preluScalarAvx2[T](arg: pointer, chunk, nChunks: int) {.
+      nimcall, gcsafe, noinline,
+      codegenDecl: "__attribute__((target(\"avx2,fma\"))) $# $#$#".} =
+    let j = cast[ptr PreluScalarJob[T]](arg)
+    preluScalarBody[T](j, (chunk * j.n) div nChunks, ((chunk + 1) * j.n) div nChunks)
+
+proc preluScalarChunk[T](arg: pointer, chunk, nChunks: int) {.nimcall, gcsafe.} =
+  when x86TargetSupported and T is SomeFloat:
+    if x86SimdLevel() >= 2:
+      preluScalarAvx2[T](arg, chunk, nChunks)
+      return
+  preluScalarBase[T](arg, chunk, nChunks)
+
+template preluBlockBody[T](j: ptr PreluBlockJob[T], b0, b1: int) {.dirty.} =
+  let ap = j.ap
+  let bp = j.bp
+  let dp = j.dp
+  let blockSize = j.blockSize
+  let bLen = j.bLen
+  var c = b0 mod bLen
+  var base = b0 * blockSize
+  for blk in b0 ..< b1:
+    let s = bp[c]
+    for k in 0 ..< blockSize:
+      dp[base + k] = preluVal(ap[base + k], s)
+    base += blockSize
+    inc c
+    if c == bLen: c = 0
+
+proc preluBlockBase[T](arg: pointer, chunk, nChunks: int) {.nimcall, gcsafe.} =
+  let j = cast[ptr PreluBlockJob[T]](arg)
+  preluBlockBody[T](j, (chunk * j.nBlocks) div nChunks,
+                     ((chunk + 1) * j.nBlocks) div nChunks)
+
+when x86TargetSupported:
+  proc preluBlockAvx2[T](arg: pointer, chunk, nChunks: int) {.
+      nimcall, gcsafe, noinline,
+      codegenDecl: "__attribute__((target(\"avx2,fma\"))) $# $#$#".} =
+    let j = cast[ptr PreluBlockJob[T]](arg)
+    preluBlockBody[T](j, (chunk * j.nBlocks) div nChunks,
+                       ((chunk + 1) * j.nBlocks) div nChunks)
 
 proc preluBlockChunk[T](arg: pointer, chunk, nChunks: int) {.nimcall, gcsafe.} =
-  let j = cast[ptr PreluBlockJob[T]](arg)
-  let b0 = (chunk * j.nBlocks) div nChunks
-  let b1 = ((chunk + 1) * j.nBlocks) div nChunks
-  var c = b0 mod j.bLen
-  for blk in b0 ..< b1:
-    let base = blk * j.blockSize
-    let s = j.bp[c]
-    for k in 0 ..< j.blockSize:
-      let x = j.ap[base + k]
-      j.dp[base + k] = (if x >= T(0): x else: x * s)
-    inc c
-    if c == j.bLen: c = 0
+  when x86TargetSupported and T is SomeFloat:
+    if x86SimdLevel() >= 2:
+      preluBlockAvx2[T](arg, chunk, nChunks)
+      return
+  preluBlockBase[T](arg, chunk, nChunks)
 
 proc bcastArithChunk[T](arg: pointer, chunk, nChunks: int) {.nimcall, gcsafe.} =
   let j = cast[ptr BcastArithJob[T]](arg)
