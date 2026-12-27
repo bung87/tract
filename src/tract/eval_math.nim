@@ -635,6 +635,11 @@ template arithChunkBody[T](j: ptr ArithChunkJob[T], i0, i1: int) {.dirty.} =
     of okMul:
       for i in i0..<i1: dp[i] = ap[i] * bp[i]
       return
+    of okPRelu:
+      for i in i0..<i1:
+        let x = ap[i]
+        dp[i] = (if x >= T(0): x else: x * bp[i])
+      return
     else:
       discard
     when T is SomeFloat:
@@ -784,6 +789,38 @@ type
     n, rank: int
     kind: OpKind
     fmodAttr: bool
+
+type
+  PreluScalarJob[T] = object
+    ap, bp, dp: ptr UncheckedArray[T]
+    n: int
+
+  PreluBlockJob[T] = object
+    ap, bp, dp: ptr UncheckedArray[T]
+    nBlocks, blockSize, bLen: int
+
+proc preluScalarChunk[T](arg: pointer, chunk, nChunks: int) {.nimcall, gcsafe.} =
+  let j = cast[ptr PreluScalarJob[T]](arg)
+  let i0 = (chunk * j.n) div nChunks
+  let i1 = ((chunk + 1) * j.n) div nChunks
+  let s = j.bp[0]
+  for i in i0 ..< i1:
+    let x = j.ap[i]
+    j.dp[i] = (if x >= T(0): x else: x * s)
+
+proc preluBlockChunk[T](arg: pointer, chunk, nChunks: int) {.nimcall, gcsafe.} =
+  let j = cast[ptr PreluBlockJob[T]](arg)
+  let b0 = (chunk * j.nBlocks) div nChunks
+  let b1 = ((chunk + 1) * j.nBlocks) div nChunks
+  var c = b0 mod j.bLen
+  for blk in b0 ..< b1:
+    let base = blk * j.blockSize
+    let s = j.bp[c]
+    for k in 0 ..< j.blockSize:
+      let x = j.ap[base + k]
+      j.dp[base + k] = (if x >= T(0): x else: x * s)
+    inc c
+    if c == j.bLen: c = 0
 
 proc bcastArithChunk[T](arg: pointer, chunk, nChunks: int) {.nimcall, gcsafe.} =
   let j = cast[ptr BcastArithJob[T]](arg)
@@ -1047,6 +1084,45 @@ proc binaryArithKernel[T](kind: OpKind, a, b, outT: Tensor, fmodAttr: bool) =
   if a.shape == outShape and b.shape == outShape:
     runArithParallel(ap, bp, dp, n, kind, fmodAttr, -1)
     return
+  when T is SomeNumber:
+    if kind == okPRelu:
+      # Scalar slope broadcast
+      if b.numel == 1:
+        var job = PreluScalarJob[T](ap: ap, bp: bp, dp: dp, n: n)
+        if n >= 262_144 and threadCount() > 1:
+          let nChunks = min(n div 65536 + 1, threadCount() * 4)
+          if nChunks > 1:
+            parallelFor(nChunks, preluScalarChunk[T], addr job)
+            return
+        preluScalarChunk[T](addr job, 0, 1)
+        return
+      # Slope varies along a single axis and is 1 elsewhere (e.g. [1,C,1,1],
+      # [C,1,1], [C] on matching trailing axis): every block of inner dims
+      # shares one scalar slope, so the inner loop stays linear and vectorizable.
+      let bShape = b.shape
+      let shift = outShape.len - bShape.len
+      var nonUnitAxes = 0
+      var chanAxis = -1
+      for ax in 0 ..< bShape.len:
+        if bShape[ax] != 1:
+          inc nonUnitAxes
+          chanAxis = ax + shift
+      if nonUnitAxes == 1 and chanAxis >= 0 and
+         bShape[chanAxis - shift] == outShape[chanAxis]:
+        var blockSize = 1
+        for ax in chanAxis + 1 ..< outShape.len:
+          blockSize *= outShape[ax]
+        let nBlocks = n div blockSize
+        if blockSize >= 2 and nBlocks > 0 and b.numel == outShape[chanAxis]:
+          var job = PreluBlockJob[T](ap: ap, bp: bp, dp: dp,
+            nBlocks: nBlocks, blockSize: blockSize, bLen: outShape[chanAxis])
+          if n >= 262_144 and threadCount() > 1:
+            let nChunks = min(nBlocks, min(n div 65536 + 1, threadCount() * 4))
+            if nChunks > 1:
+              parallelFor(nChunks, preluBlockChunk[T], addr job)
+              return
+          preluBlockChunk[T](addr job, 0, 1)
+          return
   let aStr = broadcastStrides(a.shape, outShape)
   let bStr = broadcastStrides(b.shape, outShape)
   let rank = outShape.len
