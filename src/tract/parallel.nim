@@ -78,6 +78,8 @@ when compileOption("threads"):
     tlJobCache {.threadvar.}: ptr JobDesc   # owner-only list of unused JobDescs
     tlJobCacheDepth {.threadvar.}: int
 
+  initLock(gInitLock)
+
   proc lockActive() {.inline.} =
     while true:
       var expected = 0
