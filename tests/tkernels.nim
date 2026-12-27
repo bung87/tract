@@ -397,3 +397,110 @@ block:
     except TractError:
       raised = true
     doAssert raised
+
+
+# --- Scalar and last-axis row broadcast fast paths ----------------------------
+
+proc refBroadcast(kind: OpKind, a, b: Tensor): Tensor =
+  var outShape: seq[int]
+  let rank = max(a.shape.len, b.shape.len)
+  for i in 0 ..< rank:
+    let ai = i - (rank - a.shape.len)
+    let bi = i - (rank - b.shape.len)
+    let da = if ai >= 0: a.shape[ai] else: 1
+    let db = if bi >= 0: b.shape[bi] else: 1
+    outShape.add max(da, db)
+  var n = 1
+  for d in outShape: n *= d
+  let af = toSeq[float32](a)
+  let bf = toSeq[float32](b)
+  let astr = stridesFor(a.shape)
+  let bstr = stridesFor(b.shape)
+  var outv = newSeq[float32](n)
+  var coords = newSeq[int](rank)
+  for i in 0 ..< n:
+    var rem = i
+    for ax in countdown(rank - 1, 0):
+      coords[ax] = rem mod outShape[ax]
+      rem = rem div outShape[ax]
+    var ao, bo = 0
+    for ax in 0 ..< rank:
+      let axa = ax - (rank - a.shape.len)
+      let axb = ax - (rank - b.shape.len)
+      if axa >= 0:
+        ao += (if a.shape[axa] == 1: 0 else: coords[ax] * astr[axa])
+      if axb >= 0:
+        bo += (if b.shape[axb] == 1: 0 else: coords[ax] * bstr[axb])
+    case kind
+    of okAdd: outv[i] = af[ao] + bf[bo]
+    of okSub: outv[i] = af[ao] - bf[bo]
+    of okMul: outv[i] = af[ao] * bf[bo]
+    of okDiv: outv[i] = af[ao] / bf[bo]
+    else: discard
+  fromSlice[float32](outShape, outv)
+
+proc randVec(n, seed: int): seq[float32] =
+  result = newSeq[float32](n)
+  var s = uint64(seed * 7919 + 101)
+  for i in 0 ..< n:
+    s = s * 6364136223846793005'u64 + 1442695040888963407'u64
+    result[i] = float32(int((s shr 32) mod 1000) + 1) / 250.0'f32
+
+block:
+  let savedNt = threadCount()
+  let bcastShapes = [
+    (@[3, 1, 5], @[1, 4, 5]),
+    (@[2, 3, 1], @[2, 3, 37]),
+    (@[2, 3, 37], @[2, 3, 1]),
+    (@[3, 1, 1], @[1, 4, 37]),
+    (@[64, 3000], @[1, 3000]),
+    (@[64, 3000], @[64, 1]),
+    (@[4, 1, 37, 1], @[1, 5, 1, 7])
+  ]
+  for nt in [1, 4]:
+    setThreadCount(nt)
+    var seed = 40
+    for (ash, bsh) in bcastShapes:
+      let a = fromSlice[float32](ash, randVec(shapeNumel(ash), seed))
+      let b = fromSlice[float32](bsh, randVec(shapeNumel(bsh), seed + 1))
+      inc seed, 2
+      for k in [okAdd, okSub, okMul, okDiv]:
+        let op = newOp(k)
+        let got = evalOp(op, [a, b], 1)[0]
+        let want = refBroadcast(k, a, b)
+        doAssert got.shape == want.shape, "broadcast shape mismatch"
+        let gf = toSeq[float32](got)
+        let wf = toSeq[float32](want)
+        for i in 0 ..< wf.len:
+          doAssert abs(gf[i] - wf[i]) <= 1e-5 * max(1.0'f32, abs(wf[i])),
+            "broadcast kernel mismatch kind=" & $k & " shapeA=" & $ash & " shapeB=" & $bsh
+    for k in [okAdd, okSub, okMul, okDiv]:
+      let bigA = fromSlice[float32]([2, 100003], randVec(200006, 99))
+      let sc = scalar(0.625'f32)
+      let wantR = refBroadcast(k, bigA, fromSlice[float32]([1], @[0.625'f32]))
+      let gotR = evalOp(newOp(k), [bigA, sc], 1)[0]
+      let wantL = refBroadcast(k, fromSlice[float32]([1], @[0.625'f32]), bigA)
+      let gotL = evalOp(newOp(k), [sc, bigA], 1)[0]
+      let grf = toSeq[float32](gotR)
+      let glf = toSeq[float32](gotL)
+      let wrf = toSeq[float32](wantR)
+      let wlf = toSeq[float32](wantL)
+      for i in 0 ..< wrf.len:
+        doAssert abs(grf[i] - wrf[i]) <= 1e-5 * max(1.0'f32, abs(wrf[i]))
+        doAssert abs(glf[i] - wlf[i]) <= 1e-5 * max(1.0'f32, abs(wlf[i]))
+  setThreadCount(savedNt)
+
+block:
+  # Direct dst-buffer reuse contract: compatible dst is reused and returned;
+  # mismatched shape falls back to a fresh tensor without touching dst wrongly.
+  let op = newOp(okAdd)
+  let a = full(dtF32, [4, 6], 2.0'f32)
+  let b = full(dtF32, [4, 6], 3.0'f32)
+  var dst = newTensorRaw(dtF32, [4, 6])
+  let out1 = evalOp(op, [a, b], 1, dst)[0]
+  doAssert cast[pointer](out1) == cast[pointer](dst)
+  doAssert out1.toFloats()[5] == 5.0
+  let wrongDst = newTensorRaw(dtF32, [2, 6])
+  let out2 = evalOp(op, [a, b], 1, wrongDst)[0]
+  doAssert cast[pointer](out2) != cast[pointer](wrongDst)
+  doAssert wrongDst.shape == @[2, 6]

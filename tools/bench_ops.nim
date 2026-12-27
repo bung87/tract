@@ -49,6 +49,14 @@ proc makeLayerNorm(eps: float32 = 1e-5'f32): Op =
 proc makeGelu(): Op =
   newOp(okGelu)
 
+proc makeConv(group, kh, kw, sh, sw, pad: int, fusedAct: uint8 = 0'u8): Op =
+  result = newOp(okConv)
+  result.group = group
+  result.kernelShape = @[kh, kw]
+  result.strides = @[sh, sw]
+  result.pads = @[pad, pad, pad, pad]
+  result.fusedAct = fusedAct
+
 proc makeTranspose(perm: openArray[int]): Op =
   result = newOp(okTranspose)
   result.axes = @perm
@@ -180,6 +188,25 @@ proc main() =
   addKernel("Erf [1,197,3072]", newOp(okErf), @[fillRand([1, 197, 3072], 16, -5, 5)])
   addKernel("LayerNorm [1,197,3072]", makeLayerNorm(), @[fillRand([1, 197, 3072], 17), ones(dtF32, [3072]), fillRand([3072], 18)])
   addKernel("LayerNorm [1,197,768]", makeLayerNorm(), @[fillRand([1, 197, 768], 19), ones(dtF32, [768]), fillRand([768], 20)])
+  addKernel("Conv1x1 [1,32,112,112]->[1,64,112,112] Relu",
+    makeConv(1, 1, 1, 1, 1, 0, 1'u8),
+    @[fillRand([1, 32, 112, 112], 21), fillRand([64, 32, 1, 1], 22), fillRand([64], 23)])
+  addKernel("Conv3x3 [1,32,56,56]->[1,64,56,56] s1p1",
+    makeConv(1, 3, 3, 1, 1, 1),
+    @[fillRand([1, 32, 56, 56], 24), fillRand([64, 32, 3, 3], 25), fillRand([64], 26)])
+  addKernel("Conv3x3 [1,64,56,56]->[1,128,28,28] s2p1",
+    makeConv(1, 3, 3, 2, 2, 1),
+    @[fillRand([1, 64, 56, 56], 27), fillRand([128, 64, 3, 3], 28), fillRand([128], 29)])
+  addKernel("Depthwise3x3 [1,144,56,56] s1p1 Relu",
+    makeConv(144, 3, 3, 1, 1, 1, 1'u8),
+    @[fillRand([1, 144, 56, 56], 30), fillRand([144, 1, 3, 3], 31), fillRand([144], 32)])
+  addKernel("Depthwise3x3 [1,64,112,112] s2p1 Relu",
+    makeConv(64, 3, 3, 2, 2, 1, 1'u8),
+    @[fillRand([1, 64, 112, 112], 33), fillRand([64, 1, 3, 3], 34), fillRand([64], 35)])
+  addKernel("Mul scalar broadcast [1,64,56,56]",
+    newOp(okMul), @[fillRand([1, 64, 56, 56], 36), scalar(0.375'f32)])
+  addKernel("Add scalar broadcast [1,64,56,56]",
+    newOp(okAdd), @[fillRand([1, 64, 56, 56], 37), scalar(0.25'f32)])
 
   # Graph-level builders need inputs matching their internal const shapes:
   # wrap Model input lookup by storing the inputs on the model via a helper.

@@ -55,6 +55,9 @@ proc unarySameShape*(x: Tensor, outDType: DType, shape: seq[int] = @[]): Tensor 
 # Reshape family
 # ---------------------------------------------------------------------------
 
+proc reshapeView(x: Tensor, outShape: seq[int]): Tensor =
+  newTensorView(x, outShape)
+
 proc evalReshape*(op: Op, inputs: openArray[Tensor]): Tensor =
   let x = inputs[0]
   let shapeVals = intsOf(inputs[1])
@@ -80,14 +83,14 @@ proc evalReshape*(op: Op, inputs: openArray[Tensor]): Tensor =
     outShape[inferIdx] = x.numel div known
   check(shapeNumel(outShape) == x.numel,
         "Reshape: cannot reshape " & $x.shape & " into " & $shapeVals)
-  x.reshape(outShape)
+  reshapeView(x, outShape)
 
 proc evalFlatten*(op: Op, inputs: openArray[Tensor]): Tensor =
   let x = inputs[0]
   let axis = normalizeFlattenAxis(if op.hasAxis: op.axis else: 1, x.shape.len)
   let a = prodInts(x.shape[0 ..< axis])
   let b = prodInts(x.shape[axis ..< x.shape.len])
-  x.reshape([a, b])
+  reshapeView(x, @[a, b])
 
 proc evalSqueeze*(op: Op, inputs: openArray[Tensor]): Tensor =
   let x = inputs[0]
@@ -110,7 +113,7 @@ proc evalSqueeze*(op: Op, inputs: openArray[Tensor]): Tensor =
       check(d == 1, "Squeeze: axis " & $i & " has dimension " & $d & " != 1")
     else:
       outShape.add d
-  x.reshape(outShape)
+  reshapeView(x, outShape)
 
 proc evalUnsqueeze*(op: Op, inputs: openArray[Tensor]): Tensor =
   let x = inputs[0]
@@ -128,7 +131,7 @@ proc evalUnsqueeze*(op: Op, inputs: openArray[Tensor]): Tensor =
     else:
       outShape.add x.shape[src]
       inc src
-  x.reshape(outShape)
+  reshapeView(x, outShape)
 
 type TransposeBlocksJob = object
   src, dst: pointer

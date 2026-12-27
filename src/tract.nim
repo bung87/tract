@@ -3,7 +3,7 @@
 ##
 ## Library entry point (`import tract`).
 import tract/[errors, dtype, dim, tensor, fact, npy, op, shapes, infer,
-             model, optim, runtime, onnx, parallel]
+             model, optim, runtime, onnx, parallel, profile]
 
 export errors, dtype, dim, tensor, fact, npy, op, shapes, infer, model,
-       optim, runtime, onnx, parallel
+       optim, runtime, onnx, parallel, profile

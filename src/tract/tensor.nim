@@ -7,7 +7,14 @@ type
   Tensor* = ref object
     dtype*: DType
     shape*: seq[int]
-    data*: seq[byte]   ## raw little-endian element storage, row-major
+    dataBytes: seq[byte]   ## owned raw little-endian element storage
+    viewOwner: Tensor      ## non-nil for zero-copy views: owner of dataBytes
+
+proc data*(t: Tensor): var seq[byte] {.inline.} =
+  ## Raw element byte storage (owned by this tensor or its view owner).
+  if t.viewOwner != nil:
+    return t.viewOwner.dataBytes
+  return t.dataBytes
 
 proc shapeNumel*(shape: openArray[int]): int =
   result = 1
@@ -23,6 +30,14 @@ proc rank*(t: Tensor): int = t.shape.len
 proc elemSize*(t: Tensor): int = dtypeSize(t.dtype)
 
 proc byteSize*(t: Tensor): int = numel(t) * dtypeSize(t.dtype)
+
+proc newTensorView*(t: Tensor, shape: openArray[int]): Tensor =
+  ## Zero-copy dense view of `t` with a reshaped `shape` (same element count and
+  ## row-major element order). The view keeps the backing storage alive.
+  check(t != nil, "cannot create a view of a nil tensor")
+  check(shapeNumel(shape) == t.numel, "view shape changes element count")
+  result = Tensor(dtype: t.dtype, shape: @shape)
+  result.viewOwner = (if t.viewOwner != nil: t.viewOwner else: t)
 
 proc rawPtr*(t: Tensor): pointer =
   if t.data.len == 0: nil else: addr t.data[0]
@@ -67,6 +82,20 @@ proc newTensorRaw*(dtype: DType, shape: openArray[int]): Tensor =
   ## is read (e.g. convolution and pooling).
   result = Tensor(dtype: dtype, shape: @shape)
   result.data = newSeqUninit[byte](shapeNumel(shape) * dtypeSize(dtype))
+
+proc prepareOutputTensor*(dst: Tensor, dtype: DType, shape: openArray[int]): Tensor =
+  ## Internal kernel helper: reuse caller-supplied storage when dtype, shape and
+  ## capacity match; otherwise allocate an uninitialized output tensor.
+  if dst != nil and dst.dtype == dtype and dst.shape.len == shape.len and
+     dst.data.len >= shapeNumel(shape) * dtypeSize(dtype):
+    var matches = true
+    for i in 0 ..< shape.len:
+      if dst.shape[i] != shape[i]:
+        matches = false
+        break
+    if matches:
+      return dst
+  newTensorRaw(dtype, shape)
 
 proc newTensorUninit*(dtype: DType, shape: openArray[int]): Tensor =
   ## Caller must fill every byte before reading. Elements start zeroed for

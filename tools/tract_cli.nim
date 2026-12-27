@@ -10,7 +10,7 @@ tract dump  <model.onnx> [--optimize]
 tract run   <model.onnx> [<input-file>] [--input name=file]... [--fact spec]
             [--raw] [--output out.npy] [--top N]
 tract bench <model.onnx> [<input-file>] [--input name=file]... [--fact spec]
-            [--raw] [--runs N] [--warmup N]
+            [--raw] [--runs N] [--warmup N] [--profile] [--top N]
 
 Global options:
 --threads N   number of worker threads (default: performance cores, or
@@ -208,6 +208,11 @@ proc cmdRun(args: seq[string]) =
         saveNpy(t, p)
         echo "saved ", p
 
+proc topIntArg(args: seq[string]): int =
+  let s = getOption(args, "--top", "5")
+  try: result = parseInt(s)
+  except ValueError: fail("--top expects a positive integer")
+
 proc cmdBench(args: seq[string]) =
   if args.len < 1: fail("usage: tract bench <model.onnx> [<input-file>] [options]")
   let path = args[0]
@@ -220,6 +225,10 @@ proc cmdBench(args: seq[string]) =
   let r = im.intoRunnable()
   echo "model: ", path, " optimized nodes: ", r.model.nodes.len,
        " runs=", runs, " warmup=", warmup
+  if hasFlag(args, "--profile"):
+    let profTop = if getOption(args, "--top", "").len > 0: max(1, topIntArg(args)) else: 20
+    let p = profile(r, inputs, runs = max(runs, 5), warmup = warmup)
+    stdout.write formatProfile(p, profTop)
   for i in 0..<warmup:
     discard r.run(inputs)
   var times: seq[float64] = @[]

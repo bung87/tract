@@ -2,6 +2,47 @@
 
 ## Unreleased
 
+- Operator profiling: new `profile.nim` exports `profile`, `profileModel`,
+  `summarizeOps` and `formatProfile`, and `tools/tract_cli.nim` `bench` accepts
+  `--profile` (`--top N`) to print per-operator and per-node mean latencies,
+  shares and output shapes.
+- Static execution plans and buffer reuse for `State` (`execplan.nim`):
+  `State.run` caches slot layout, use counts and concrete output shapes per
+  input shape/dtype signature (up to 8 signatures, with stateless fallback for
+  `If`/`Loop` and shape-stream overflow) and recycles exclusive last-use
+  intermediate tensors through a per-`State` pool. Model inputs, model outputs,
+  constants and buffers shared with views are never pooled or overwritten.
+  `state.lastPlanStats(inputs)` exposes pool/in-place statistics. Opt-in in-place
+  unary/binary execution is available via `state.planCache.inPlace = true`
+  (default off: measured faster to keep out-of-place row kernels local).
+- Zero-copy graph views: `newTensorView(t, shape)` shares tensor byte storage
+  (holding the owner alive), and graph-level `Reshape`, `Flatten`, `Squeeze` and
+  `Unsqueeze` now return views instead of copying element data. `Tensor.data`
+  is now an inline var accessor backed by internal storage, keeping existing
+  `t.data` read/write/indexing code source-compatible; `Tensor.reshape` still
+  copies.
+- Output-buffer (`dst`) reuse in `evalOp` and kernels for unary, binary, `Clip`,
+  `Softmax`/`LogSoftmax`, `Conv`, `MatMul`, `Gemm`, average/global pooling,
+  `BatchNorm` and `LayerNorm` (LayerNorm no longer zero-fills output buffers
+  before overwriting them).
+- SIMD pointwise/broadcast improvements: dedicated scalar-broadcast loops and
+  last-axis contiguous/stride-0 row loops for `Add`/`Sub`/`Mul`/`Div` (parallel
+  across rows for large shapes); runtime-dispatched AVX2+FMA target variants
+  for float32 depthwise 3x3, float32 unary activations, binary arithmetic and
+  scalar broadcast on GCC/clang x86 (`__builtin_cpu_supports`, disabled by
+  `-d:tractNoAvx2`). Cross-compiled x86-64 disassembly confirms `vfmadd*`,
+  `vmulps`/`vaddps`/`vsubps`/`vdivps` in these target functions; x86-64 baseline
+  execution verified under Rosetta (local Rosetta reports no AVX2, so AVX2
+  paths still need runtime timing on a physical AVX2 host).
+- Local Apple M1 (`-d:release`) microbenchmarks against pre-change HEAD:
+  60-reshape 4 MB graph median ~6.7 ms -> ~0.014 ms; scalar `Mul` broadcast
+  `[1,64,56,56]` ~0.43 ms -> ~0.013 ms; 90-op broadcast Add/Mul/ReLU chain
+  ~4.5 ms -> ~0.41 ms; MobileNetV2 2-thread latency unchanged (~3.8 ms median,
+  Conv is 99.7% of operator time). `bench_ops` adds Conv1x1/Conv3x3, Depthwise3x3
+  stride 1/2 and scalar-broadcast cases. Added regression tests for zero-copy
+  views, pool/in-place lifetimes, held outputs, protected view outputs,
+  dynamic batch plans, >16-input nodes and broadcast kernels (1 and 4 threads).
+
 ## 0.7.0 - 2026-12-27
 
 - Add compile-time `-d:tractDefaultThreads=N` option setting the default thread

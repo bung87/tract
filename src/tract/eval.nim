@@ -2,9 +2,13 @@
 import errors, dtype, tensor, op
 import eval_math, eval_conv, eval_array, eval_reduce, eval_rnn, eval_dsp
 
-proc evalOp*(op: Op, inputs: openArray[Tensor], nOutputs: int): seq[Tensor] =
+proc evalOp*(op: Op, inputs: openArray[Tensor], nOutputs: int,
+             dst: Tensor = nil): seq[Tensor] =
   ## Evaluate `op` given its already evaluated inputs. Missing optional inputs
   ## are represented by `nil` entries. Returns one tensor per declared output.
+  ## `dst`, when supplied, is candidate storage for a single-output kernel;
+  ## kernels reuse it only when dtype, shape and capacity match and always
+  ## return their actual output tensor(s).
   case op.kind
   of okConst:
     result = @[op.value]
@@ -13,7 +17,7 @@ proc evalOp*(op: Op, inputs: openArray[Tensor], nOutputs: int): seq[Tensor] =
   of okAdd, okSub, okMul, okDiv, okPow, okMax, okMin, okMod, okPRelu,
      okEqual, okGreater, okGreaterOrEqual, okLess, okLessOrEqual,
      okAnd, okOr, okXor:
-    result = @[evalBinary(op, inputs)]
+    result = @[evalBinary(op, inputs, dst)]
   of okSum, okMean:
     result = @[evalVariadic(op, inputs)]
   of okWhere:
@@ -22,31 +26,31 @@ proc evalOp*(op: Op, inputs: openArray[Tensor], nOutputs: int): seq[Tensor] =
      okSin, okCos, okTan, okAsin, okAcos, okAtan, okSinh, okCosh, okSigmoid, okTanh,
      okRelu, okLeakyRelu, okElu, okSelu, okHardSigmoid, okHardSwish, okSoftplus,
      okSoftsign, okGelu, okMish, okSilu, okErf, okNot:
-    result = @[evalUnary(op, inputs)]
+    result = @[evalUnary(op, inputs, dst)]
   of okClip:
-    result = @[evalClip(op, inputs)]
+    result = @[evalClip(op, inputs, dst)]
   of okIsNaN:
     result = @[evalIsNaN(op, inputs)]
   of okSoftmax, okLogSoftmax:
-    result = @[evalSoftmax(op, inputs)]
+    result = @[evalSoftmax(op, inputs, dst)]
   of okMatMul:
-    result = @[evalMatMul(op, inputs)]
+    result = @[evalMatMul(op, inputs, dst)]
   of okGemm:
-    result = @[evalGemm(op, inputs)]
+    result = @[evalGemm(op, inputs, dst)]
   of okConv:
-    result = @[evalConv(op, inputs)]
+    result = @[evalConv(op, inputs, dst)]
   of okConvTranspose:
     result = @[evalConvTranspose(op, inputs)]
   of okMaxPool:
     result = evalMaxPool(op, inputs, nOutputs)
   of okAveragePool:
-    result = @[evalAveragePool(op, inputs)]
+    result = @[evalAveragePool(op, inputs, dst)]
   of okGlobalAveragePool, okGlobalMaxPool:
-    result = @[evalGlobalPool(op, inputs)]
+    result = @[evalGlobalPool(op, inputs, dst)]
   of okBatchNorm:
-    result = @[evalBatchNorm(op, inputs)]
+    result = @[evalBatchNorm(op, inputs, dst)]
   of okLayerNorm:
-    result = @[evalLayerNorm(op, inputs)]
+    result = @[evalLayerNorm(op, inputs, dst)]
   of okInstanceNorm:
     result = @[evalInstanceNorm(op, inputs)]
   of okScatterND:

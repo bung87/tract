@@ -648,9 +648,9 @@ proc conv3x3Kernel[T](xp, wp, bp, outp, sp: ptr UncheckedArray[T],
     of 2: conv3x3Launch[T, 2, false](xp, wp, bp, outp, sp, N, IC, IH, IW, OC, OH, OW, sh, sw, pbH, pbW, lo, hi)
     else: conv3x3Launch[T, 0, false](xp, wp, bp, outp, sp, N, IC, IH, IW, OC, OH, OW, sh, sw, pbH, pbW, lo, hi)
 
-proc conv3x3DepthwiseRange[T; ACT: static int; ADD: static bool](xp, wp, bp, outp, sp: ptr UncheckedArray[T],
+template conv3x3DepthwiseRangeBody[T; ACT: static int; ADD: static bool](xp, wp, bp, outp, sp: ptr UncheckedArray[T],
                               N, C, IH, IW, OH, OW: int,
-                              sh, sw, pbH, pbW, pStart, pEnd: int, lo, hi: T) =
+                              sh, sw, pbH, pbW, pStart, pEnd: int, lo, hi: T) {.dirty.} =
   ## Output-stationary depthwise 3x3 convolution (group == in == out
   ## channels, dilation 1).
   if sh == 1 and sw == 1 and pbH == 1 and pbW == 1 and OH == IH and OW == IW and
@@ -822,6 +822,32 @@ proc conv3x3DepthwiseRange[T; ACT: static int; ADD: static bool](xp, wp, bp, out
       else:
         for ow in 0..<OW:
           outp[outRow + ow] = scalarPixel(ow)
+
+proc conv3x3DepthwiseRangeBase[T; ACT: static int; ADD: static bool](xp, wp, bp, outp, sp: ptr UncheckedArray[T],
+                              N, C, IH, IW, OH, OW: int,
+                              sh, sw, pbH, pbW, pStart, pEnd: int, lo, hi: T) =
+  conv3x3DepthwiseRangeBody[T, ACT, ADD](xp, wp, bp, outp, sp, N, C, IH, IW, OH, OW,
+                                        sh, sw, pbH, pbW, pStart, pEnd, lo, hi)
+
+when x86TargetSupported:
+  proc conv3x3DepthwiseRangeAvx2[T; ACT: static int; ADD: static bool](xp, wp, bp, outp, sp: ptr UncheckedArray[T],
+                              N, C, IH, IW, OH, OW: int,
+                              sh, sw, pbH, pbW, pStart, pEnd: int, lo, hi: T) {.
+      codegenDecl: "__attribute__((target(\"avx2,fma\"))) $# $#$#",
+      noinline, gcsafe.} =
+    conv3x3DepthwiseRangeBody[T, ACT, ADD](xp, wp, bp, outp, sp, N, C, IH, IW, OH, OW,
+                                          sh, sw, pbH, pbW, pStart, pEnd, lo, hi)
+
+proc conv3x3DepthwiseRange[T; ACT: static int; ADD: static bool](xp, wp, bp, outp, sp: ptr UncheckedArray[T],
+                              N, C, IH, IW, OH, OW: int,
+                              sh, sw, pbH, pbW, pStart, pEnd: int, lo, hi: T) =
+  when x86TargetSupported and T is float32:
+    if x86SimdLevel() >= 2:
+      conv3x3DepthwiseRangeAvx2[T, ACT, ADD](xp, wp, bp, outp, sp, N, C, IH, IW, OH, OW,
+                                            sh, sw, pbH, pbW, pStart, pEnd, lo, hi)
+      return
+  conv3x3DepthwiseRangeBase[T, ACT, ADD](xp, wp, bp, outp, sp, N, C, IH, IW, OH, OW,
+                                        sh, sw, pbH, pbW, pStart, pEnd, lo, hi)
 
 type
   ConvDx3Task[T] = object
@@ -1148,7 +1174,7 @@ proc convNdKernel[T](xp, wp, bp, outp: ptr UncheckedArray[T],
             if valid:
               outp[outBase + oFlat] += w * xp[xBase + inOff]
 
-proc evalConv*(op: Op, inputs: openArray[Tensor]): Tensor =
+proc evalConv*(op: Op, inputs: openArray[Tensor], dst: Tensor = nil): Tensor =
   let x0 = inputs[0]
   let w0 = inputs[1]
   let hasBias = inputs.len > 2 and not inputs[2].isNil
@@ -1193,7 +1219,7 @@ proc evalConv*(op: Op, inputs: openArray[Tensor]): Tensor =
     check(bias.numel == OC, "Conv: bias length " & $bias.numel & " != output channels " & $OC)
   var outShape = @[x.shape[0], OC] & spec.outSp
   for d in outShape: check(d >= 0, "Conv: negative output dimension")
-  var outp = newTensorRaw(dt, outShape)
+  var outp = prepareOutputTensor(if outDt == dt: dst else: nil, dt, outShape)
   if outp.numel == 0:
     return (if outDt != dt: outp.convertTo(outDt) else: outp)
   if hasSkip:
@@ -1509,7 +1535,7 @@ proc evalMaxPool*(op: Op, inputs: openArray[Tensor], nOutputs: int): seq[Tensor]
   if nOutputs > 2: tractError("MaxPool: unsupported extra outputs")
   res
 
-proc evalAveragePool*(op: Op, inputs: openArray[Tensor]): Tensor =
+proc evalAveragePool*(op: Op, inputs: openArray[Tensor], dst: Tensor = nil): Tensor =
   let x0 = inputs[0]
   let dt = x0.dtype
   check(dt.isFloat, "AveragePool: only floating point dtypes are supported")
@@ -1535,7 +1561,7 @@ proc evalAveragePool*(op: Op, inputs: openArray[Tensor]): Tensor =
   let outSpNum = prodInts(spec.outSp)
   let inSpStr = stridesFor(inSp)
   var outShape = @[N, C] & spec.outSp
-  var outp = newTensorRaw(cdt, outShape)
+  var outp = prepareOutputTensor(if dt == cdt: dst else: nil, cdt, outShape)
   let kNum = prodInts(kernel)
   withNumericType(cdt):
     let xp = cast[ptr UncheckedArray[Elem]](addr x.data[0])
@@ -1575,7 +1601,7 @@ proc evalAveragePool*(op: Op, inputs: openArray[Tensor]): Tensor =
     return outp.convertTo(dt)
   outp
 
-proc evalGlobalPool*(op: Op, inputs: openArray[Tensor]): Tensor =
+proc evalGlobalPool*(op: Op, inputs: openArray[Tensor], dst: Tensor = nil): Tensor =
   let x0 = inputs[0]
   let dt = x0.dtype
   var x = x0
@@ -1588,7 +1614,7 @@ proc evalGlobalPool*(op: Op, inputs: openArray[Tensor]): Tensor =
   let spNum = prodInts(x.shape[2 ..< x.shape.len])
   var outShape = @[N, C]
   for i in 2..<x.shape.len: outShape.add 1
-  var outp = newTensorRaw(cdt, outShape)
+  var outp = prepareOutputTensor(if dt == cdt: dst else: nil, cdt, outShape)
   let isMax = op.kind == okGlobalMaxPool
   withNumericType(cdt):
     let xp = cast[ptr UncheckedArray[Elem]](addr x.data[0])
@@ -1636,7 +1662,7 @@ proc evalGlobalPool*(op: Op, inputs: openArray[Tensor]): Tensor =
 # BatchNormalization / LayerNormalization
 # ---------------------------------------------------------------------------
 
-proc evalBatchNorm*(op: Op, inputs: openArray[Tensor]): Tensor =
+proc evalBatchNorm*(op: Op, inputs: openArray[Tensor], dst: Tensor = nil): Tensor =
   let x0 = inputs[0]
   var dt = x0.dtype
   var x = x0
@@ -1654,7 +1680,7 @@ proc evalBatchNorm*(op: Op, inputs: openArray[Tensor]): Tensor =
   let C = x.shape[1]
   let spNum = prodInts(x.shape[2 ..< rank])
   check(params[0].numel == C, "BatchNormalization: scale size mismatch")
-  var outp = newTensorRaw(dt, x.shape)
+  var outp = prepareOutputTensor(if x0.dtype == dt: dst else: nil, dt, x.shape)
   withNumericType(dt):
     let xp = cast[ptr UncheckedArray[Elem]](addr x.data[0])
     let op64 = cast[ptr UncheckedArray[Elem]](addr outp.data[0])
@@ -1807,7 +1833,7 @@ proc layerNormChunk[T](arg: pointer, chunk, nChunks: int) {.nimcall, gcsafe.} =
   let r1 = ((chunk + 1) * j.outer) div nChunks
   layerNormRows[T](j, r0, r1)
 
-proc evalLayerNorm*(op: Op, inputs: openArray[Tensor]): Tensor =
+proc evalLayerNorm*(op: Op, inputs: openArray[Tensor], dst: Tensor = nil): Tensor =
   let x0 = inputs[0]
   let hasSkip = op.fusedAdd
   check(not hasSkip or (inputs.len >= 4 and not inputs[3].isNil),
@@ -1833,7 +1859,7 @@ proc evalLayerNorm*(op: Op, inputs: openArray[Tensor]): Tensor =
   let sStr = broadcastStrides(scale.shape, normDims)
   var bStr: seq[int]
   if hasBias: bStr = broadcastStrides(bias.shape, normDims)
-  var outp = newTensorUninit(dt, shape)
+  var outp = prepareOutputTensor(if x0.dtype == dt: dst else: nil, dt, shape)
   if D == 0 or outer == 0:
     if x0.dtype != dt: return outp.convertTo(x0.dtype)
     return outp

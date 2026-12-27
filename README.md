@@ -83,10 +83,12 @@ let outputs = state.run(@[inputTensor])   # seq[Tensor]
 
 ### Core types
 
-- `Tensor` — row-major raw bytes with a `DType` and `shape`; helpers include
+- `Tensor` — row-major raw bytes with a `DType` and `shape` (`t.data` is an
+  inline var accessor over the backing byte sequence); helpers include
   `tensor(shape, data)`, `fromSlice[T]`, `fromRawBytes`, `zeros`, `ones`,
   `full`, `scalar`, `toSeq[T]`, `toFloats`, `convertTo`, `reshape`, `flatten`,
-  `allClose`, `at[T]`.
+  `allClose`, `at[T]`, and `newTensorView(t, shape)` which builds a zero-copy
+  view sharing the backing bytes (`t.reshape` keeps its copying semantics).
 - `DType` — `bool`, `u8/u16/u32/u64`, `i8/i16/i32/i64`, `f16/bf16/f32/f64`,
   with `parseDType("float32")`, `promoteDTypes`, `dtypeSize`.
 - `Fact` — a `DType` plus `seq[Dim]`; parses/renders the tract format
@@ -113,7 +115,15 @@ let outputs = state.run(@[inputTensor])   # seq[Tensor]
   fusion into Softmax's reduction passes (`fusedAdd`), and dead code elimination
   (shared intermediate nodes are kept whenever other consumers or graph
   outputs still reference them).
-- `runtime.nim` — `Runnable`, `State`, `Runtime`.
+- `runtime.nim` / `execplan.nim` — `Runnable`, `State`, `Runtime`. `State.run`
+  executes a cached static plan per concrete input shape/dtype signature
+  (slot layout, use counts and concrete output shapes precomputed once) and
+  recycles non-output intermediate `Tensor` buffers through a state-local
+  pool at their last consumer; `state.lastPlanStats(inputs)` reports pool
+  hits/misses, retained buffers/bytes and in-place counts. In-place unary/binary
+  writes are available as an opt-in (`state.planCache.inPlace = true`).
+- `profile.nim` — per-node execution profiling with `profile(runnable, inputs,
+  runs, warmup)` or `profileModel`, `summarizeOps`, and `formatProfile`.
 - `src/tract.nim` — library entry point (re-exports the modules).
 
 ### Supported ONNX operators
@@ -180,9 +190,12 @@ hyperthread-sibling contention. Multiple host threads may run separate `Model` i
 each parallel region publishes an independent job to the shared pool and
 participating workers claim chunks dynamically from open jobs, so concurrent
 sessions overlap instead of serializing on a global dispatch lock. Callbacks
-must not call `parallelFor` recursively. Under the default ORC memory manager
-(refcounts are not atomic), each `Model`/`Runnable`'s `Tensor` references must
-stay on one thread unless built with `--mm:atomicArc`.
+must not call `parallelFor` recursively. Each `State` (including its cached
+execution plan and buffer pool) is a single-session object and must stay on one
+thread; concurrent host threads should each `spawnState` their own state.
+Under the default ORC memory manager (refcounts are not atomic), each
+`Model`/`Runnable`'s `Tensor` references must stay on one thread unless built
+with `--mm:atomicArc`.
 
 Compile-time thread count option (default behavior unchanged when omitted):
 
@@ -221,8 +234,11 @@ to parallel, cache-panel-blocked 4x16 SIMD FMA tiles with fused bias/GELU
 epilogue. On x86 (gcc/clang) pure-Nim `MatMul`/`Gemm` and 1x1/im2col conv 4x16
 kernels also build runtime-dispatched AVX2+FMA and AVX-512F+FMA variants
 selected via `__builtin_cpu_supports`, so binaries stay portable to baseline
-x86-64 CPUs (`-d:tractNoAvx2` disables these wider variants; MSVC builds use
-the baseline kernels). Non-AMX `sysConv*` BLAS paths apply on Linux, Windows
+x86-64 CPUs. Float32 depthwise 3x3, float32 pointwise unary activations and
+binary / scalar-broadcast arithmetic additionally build runtime-dispatched
+AVX2+FMA variants (used at `x86SimdLevel() >= 2`, including AVX-512 hosts).
+`-d:tractNoAvx2` disables these wider variants; MSVC builds use the baseline
+kernels. Non-AMX `sysConv*` BLAS paths apply on Linux, Windows
 and POSIX hosts when `systemBlasAvailable()` and thread control allow it.
 `-d:tractNoBlas` disables runtime BLAS (including BLAS conv paths);
 `-d:tractNoAmx` skips the macOS AMX specialization to exercise the BLAS (or,
@@ -257,7 +273,26 @@ The CPU runtime is tuned for convolution-heavy vision models (build with
   outside the AMX path use a K-vectorized GEMV path with four 4-lane accumulators.
 - Group-1 convolutions with other kernel sizes, strides, dilations or padding
   are lowered to im2col + the same 1x1 GEMM kernel; depthwise 3x3 convolutions
-  use branch-free pad-1 vector kernels for both stride 1 and stride 2.
+  use branch-free pad-1 vector kernels for both stride 1 and stride 2, with
+  runtime-dispatched AVX2+FMA variants on x86.
+- Pointwise kernels avoid unnecessary memory passes and allocations: scalar
+  broadcasts (`Add`/`Sub`/`Mul`/`Div` with a scalar operand) and last-axis
+  broadcasts whose inner stride is 0 or 1 run specialized contiguous row loops
+  (switching on the operator outside the inner loop, parallelized across rows
+  for large tensors) instead of decoding coordinates per element. Unary,
+  binary, `Clip`, `Softmax`, `Conv`, `MatMul`, `Gemm`, pooling and norm kernels
+  accept reusable caller/pool output buffers (`dst`) and fall back to a fresh
+  uninitialized tensor whenever shape, dtype or capacity differs.
+- `Reshape`, `Flatten`, `Squeeze` and `Unsqueeze` in graph evaluation are
+  zero-copy views (`newTensorView` sharing the backing bytes and holding the
+  owner alive). `State.run` plans static slot shapes and lifetimes once per
+  input signature, returns last-use intermediate buffers to its pool, and
+  never recycles model inputs, model outputs, constants or buffers shared
+  with a view. Control-flow (`If`/`Loop`) models and highly dynamic shape
+  streams fall back to the stateless executor. In-place unary/binary ops on
+  exclusive last-use intermediates exist behind `state.planCache.inPlace`
+  (off by default: out-of-place broadcast kernels measured faster in local
+  benchmarks).
 - The optimizer fuses Conv + Relu/Clip and Conv + Add (residual) into the
   convolution epilogue, removing most pointwise passes from MobileNetV2-style
   graphs.
@@ -271,6 +306,22 @@ The CPU runtime is tuned for convolution-heavy vision models (build with
   pooling, transpose, reduce and top-k kernels that overwrite every output
   byte allocate uninitialized buffers (`newTensorRaw`) instead of zeroing
   them first (and MaxPool only allocates its indices tensor when requested).
+
+### Operator profiling
+
+Use `profile(runnable, inputs, runs, warmup)` (or `profileModel`) to measure
+per-node `evalOp` wall time after warmup and aggregate it by operator type,
+or run the developer CLI with `--profile`:
+
+```nim
+let r = im.intoRunnable()
+echo formatProfile(profile(r, @[inputTensor], runs = 50, warmup = 10), topN = 20)
+```
+
+```sh
+nim c -d:release --path:src -o:/tmp/tract-cli tools/tract_cli.nim
+/tmp/tract-cli bench model.onnx input.npy --threads 2 --warmup 5 --runs 30 --profile --top 15
+```
 
 Cross-engine end-to-end comparison on MobileNetV2 (`mobilenetv2-7.onnx`,
 f32, full graph optimizations enabled, Apple M1, macOS 27.3.1, re-measured
@@ -311,7 +362,8 @@ Measurement notes:
 
 ### Operator and fusion microbenchmarks
 
-`tools/bench_ops.nim` benchmarks Softmax, Transpose, GELU/Erf, LayerNorm and
+`tools/bench_ops.nim` benchmarks Softmax, Transpose, GELU/Erf, LayerNorm,
+Conv1x1/Conv3x3, Depthwise 3x3 (stride 1/2), scalar-broadcast `Mul`/`Add`, and
 linear-layer `MatMul`/`Gemm` shapes (including ViT attention shapes) plus fused
 graph patterns (`MatMul+Bias`, exact GELU subgraph, `MatMul+Bias+GELU`,
 `Residual Add+LayerNorm`), reporting median/min latency, compute node counts,

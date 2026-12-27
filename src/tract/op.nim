@@ -227,14 +227,14 @@ proc isPure*(op: Op): bool =
   op.kind notin {okSource, okDropout, okRandomNormalLike, okRandomUniformLike,
                  okIf, okLoop}
 
-proc isElementwiseUnary(k: OpKind): bool =
+proc isElementwiseUnary*(k: OpKind): bool =
   k in {okNeg, okAbs, okReciprocal, okSqrt, okExp, okLog, okCeil, okFloor, okRound,
         okSign, okSin, okCos, okTan, okAsin, okAcos, okAtan, okSinh, okCosh,
         okSigmoid, okTanh,
         okRelu, okLeakyRelu, okElu, okSelu, okHardSigmoid, okHardSwish, okSoftplus,
         okSoftsign, okGelu, okMish, okSilu, okErf, okNot}
 
-proc isElementwiseBinary(k: OpKind): bool =
+proc isElementwiseBinary*(k: OpKind): bool =
   k in {okAdd, okSub, okMul, okDiv, okPow, okMax, okMin, okMod, okPRelu,
         okEqual, okGreater, okGreaterOrEqual, okLess, okLessOrEqual,
         okAnd, okOr, okXor}

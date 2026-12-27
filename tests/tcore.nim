@@ -2,6 +2,7 @@
 ## inference, runtime state and error handling.
 import std/[os, strutils, tables, math]
 import tract
+import tract/eval
 
 template expectError(what: string, body: untyped) =
   block:
@@ -596,5 +597,233 @@ block:
 
       setThreadCount(savedTractThreads)
       sysBlasPrepareMainThread(threadCount())
+
+# --- Zero-copy reshape views and State execution plan reuse ------------------
+
+block:
+  var vals = newSeq[float32](24)
+  for i in 0..<vals.len: vals[i] = float32(i)
+  let x = fromSlice[float32]([2, 3, 4], vals)
+  let shapeT = tensor(@[2], @[6'i64, 4])
+  let r = evalOp(newOp(okReshape), [x, shapeT], 1)[0]
+  doAssert r.shape == @[6, 4]
+  doAssert unsafeAddr(r.data[0]) == unsafeAddr(x.data[0]), "Reshape should share data"
+  dataPtr[float32](r)[0] = 99.0'f32
+  doAssert toSeq[float32](x)[0] == 99.0'f32
+  let fl = evalOp(newOp(okFlatten), [x], 1)[0]
+  doAssert fl.shape == @[2, 12]
+  doAssert unsafeAddr(fl.data[0]) == unsafeAddr(x.data[0])
+  # Public Tensor.reshape keeps its value-copy semantics.
+  let rc = x.reshape([4, 6])
+  dataPtr[float32](rc)[1] = -123.0'f32
+  doAssert toSeq[float32](x)[1] != -123.0'f32
+
+block:
+  proc buildChain(): Model =
+    result = newModel()
+    let x = result.addInput("x", parseFact("N,16,f32"))
+    let w = result.addConst(ones(dtF32, [16, 16]))
+    let mm = result.addNode(newOp(okMatMul), [x, w])
+    let t = result.addNode(newOp(okTanh), [mm])
+    let rl = result.addNode(newOp(okRelu), [t])
+    result.addOutput(rl, "y")
+    result.inferModelFacts()
+
+  let m = buildChain()
+  let r = intoRunnable(m)
+  let st = spawnState(r)
+  st.planCache.inPlace = true  # opt-in in-place path is exercised explicitly
+  let x1 = full(dtF32, [2, 16], 0.25'f32)
+  let ref1 = runModel(r.model, [x1])[0]
+  let held = st.run([x1])
+  for run in 0..<5:
+    let got = st.run([x1])
+    doAssert got[0].allClose(ref1, 1e-5, 1e-5)
+  let stStats1 = st.lastPlanStats([x1])
+  doAssert stStats1.inPlaceOps > 0, "expected in-place unary chain on intermediates"
+  doAssert stStats1.runs >= 6
+  # Held outputs must never be recycled or overwritten by later runs.
+  let x2 = full(dtF32, [2, 16], -0.75'f32)
+  let out2 = st.run([x2])
+  doAssert held[0].allClose(ref1, 0.0, 0.0)
+  doAssert not out2[0].allClose(ref1, 1e-4, 1e-4)
+  doAssert toSeq[float32](x1)[0] == 0.25'f32, "model input must stay unmodified"
+  # Dynamic input signature switches between cached plans without errors.
+  let x3 = full(dtF32, [5, 16], 0.5'f32)
+  let out3 = st.run([x3])
+  doAssert out3[0].shape == @[5, 16]
+  doAssert st.run([x1])[0].allClose(ref1, 1e-5, 1e-5)
+
+block:
+  # Views and shared intermediates must not be overwritten in place, and
+  # intermediate tensors exposed as model outputs must keep their values.
+  proc buildBranchy(): Model =
+    result = newModel()
+    let x = result.addInput("x", parseFact("N,16,f32"))
+    let w = result.addConst(ones(dtF32, [16, 16]))
+    let mm = result.addNode(newOp(okMatMul), [x, w], name = "mm")
+    let t = result.addNode(newOp(okTanh), [mm], name = "t")
+    let flat = newOp(okReshape)
+    let v = result.addNode(flat, [t, result.addConst(tensor(@[2], @[-1'i64, 8]))])
+    let a = result.addNode(newOp(okRelu), [v], name = "from_view")
+    let b = result.addNode(newOp(okSigmoid), [t], name = "from_t")
+    result.addOutput(a, "a")
+    result.addOutput(b, "b")
+    result.addOutput(mm, "mm_out")
+    result.inferModelFacts()
+
+  let m = buildBranchy()
+  let r = intoRunnable(m)
+  let st = spawnState(r)
+  for shape in [@[2, 16], @[3, 16], @[2, 16]]:
+    let x = full(dtF32, shape, 0.4'f32)
+    let want = runModel(r.model, [x])
+    let got = st.run([x])
+    doAssert got.len == 3
+    for k in 0..<3:
+      doAssert got[k].allClose(want[k], 1e-5, 1e-5), "branch output mismatch"
+    doAssert toSeq[float32](x)[0] == 0.4'f32
+
+block:
+  # Two independent MatMul branches produce non-aliasing fresh intermediates
+  # that are recycled into the pool on their last use and reused next run.
+  let m = newModel()
+  let x = m.addInput("x", parseFact("2,8,f32"))
+  let w1 = m.addConst(ones(dtF32, [8, 8]))
+  let w2 = m.addConst(full(dtF32, [8, 8], 0.5'f32))
+  let a = m.addNode(newOp(okMatMul), [x, w1])
+  let b = m.addNode(newOp(okMatMul), [x, w2])
+  let sum = m.addNode(newOp(okAdd), [a, b])
+  m.addOutput(sum)
+  m.inferModelFacts()
+  let r = intoRunnable(m)
+  let st = spawnState(r)
+  let xt = full(dtF32, [2, 8], 0.1'f32)
+  for i in 0..<4:
+    let got = st.run([xt])
+    doAssert got[0].allClose(runModel(r.model, [xt])[0], 1e-5, 1e-5)
+  let psDefault = st.lastPlanStats([xt])
+  doAssert psDefault.poolHits > 0, "expected pooled buffer reuse"
+  doAssert psDefault.inPlaceOps == 0, "in-place is opt-in and off by default"
+
+block:
+  # A model output that is a zero-copy view of an intermediate must prevent
+  # that intermediate's backing storage from entering the buffer pool, both
+  # for the rest of the current run and for subsequent runs.
+  let m = newModel()
+  let x = m.addInput("x", parseFact("1,16,f32"))
+  let w = m.addConst(ones(dtF32, [16, 16]))
+  let mm = m.addNode(newOp(okMatMul), [x, w])
+  let t = m.addNode(newOp(okTanh), [mm])
+  let v = m.addNode(newOp(okReshape), [t, m.addConst(tensor(@[2], @[-1'i64, 8]))])
+  let side = m.addNode(newOp(okRelu), [v])
+  let c = m.addConst(ones(dtF32, [1, 8]))
+  let outEdge = m.addNode(newOp(okAdd), [side, c])
+  m.addOutput(v, "view_out")
+  m.addOutput(outEdge, "out")
+  m.inferModelFacts()
+  let r = intoRunnable(m)
+  let st = spawnState(r)
+  let xa = full(dtF32, [1, 16], 0.3'f32)
+  let xb = full(dtF32, [1, 16], -1.7'f32)
+  let wantA = runModel(r.model, [xa])
+  let first = st.run([xa])
+  let snapshotV = first[0].toFloats()
+  for k in 0..<4:
+    let gotB = st.run([xb])
+    doAssert gotB[0].allClose(runModel(r.model, [xb])[0], 1e-5, 1e-5)
+  doAssert first[0].toFloats() == snapshotV, "held view output was mutated"
+  doAssert first[0].allClose(wantA[0], 0.0, 0.0)
+
+block:
+  # Scalar broadcast fast paths preserve operand order and integer semantics.
+  let x = fromSlice[float32]([3, 4], @[1.0'f32, 2.0, 3.0, 4.0, -2.0, -4.0, 6.0, 8.0, 0.5, 1.5, -3.0, 9.0])
+  let xf = toSeq[float32](x)
+  let s = scalar(2.0'f32)
+  for k in [okAdd, okSub, okMul, okDiv]:
+    let op = newOp(k)
+    let right = evalOp(op, [x, s], 1)[0].toFloats()
+    let left = evalOp(op, [s, x], 1)[0].toFloats()
+    for i in 0..<xf.len:
+      let v = float64(xf[i])
+      case k
+      of okAdd:
+        doAssert abs(right[i] - (v + 2.0)) < 1e-6
+        doAssert abs(left[i] - (2.0 + v)) < 1e-6
+      of okSub:
+        doAssert abs(right[i] - (v - 2.0)) < 1e-6
+        doAssert abs(left[i] - (2.0 - v)) < 1e-6
+      of okMul:
+        doAssert abs(right[i] - v * 2.0) < 1e-6
+      of okDiv:
+        doAssert abs(left[i] - (2.0 / v)) < 1e-5
+      else:
+        doAssert false
+  let xi = fromSlice[int32]([2, 3], @[10'i32, -20, 30, -7, 14, 21])
+  let si = scalar(3'i32)
+  let subLeft = evalOp(newOp(okSub), [si, xi], 1)[0]
+  doAssert toSeq[int32](subLeft) == @[-7'i32, 23, -27, 10, -11, -18]
+
+block:
+  let m = newModel()
+  let x = m.addInput("x", parseFact("4,8,f32"))
+  let w = m.addConst(ones(dtF32, [8, 8]))
+  let b = m.addConst(ones(dtF32, [8]))
+  let mm = m.addNode(newOp(okMatMul), [x, w])
+  let add = m.addNode(newOp(okAdd), [mm, b])
+  let t = m.addNode(newOp(okTanh), [add])
+  m.addOutput(t)
+  m.inferModelFacts()
+  let r = intoRunnable(m)
+  let xt = ones(dtF32, [4, 8])
+  let p = profile(r, [xt], runs = 3, warmup = 1)
+  doAssert p.runs == 3
+  var expectedNodes = 0
+  for n in r.model.nodes:
+    if n.op.kind notin {okSource, okConst}: inc expectedNodes
+  doAssert p.nodes.len == expectedNodes
+  var shareSum = 0.0
+  for n in p.nodes:
+    shareSum += n.share
+    doAssert n.calls == 3
+    doAssert n.meanMs >= 0.0
+  doAssert abs(shareSum - 1.0) < 1e-9
+  doAssert summarizeOps(p).len >= 1
+  doAssert formatProfile(p, 5).contains("by operator")
+
+block:
+  # Nodes with >16 inputs use the heap fallback input buffer in both the
+  # State execution plan and the per-node profiler.
+  let m = newModel()
+  let x = m.addInput("x", parseFact("3,20,f32"))
+  var parts: seq[Edge] = @[]
+  for i in 0 ..< 20:
+    let idxT = m.addConst(fromSlice[int64]([1], @[int64(i)]))
+    let axisAttr = newOp(okSlice)
+    # Narrow along axis 1 to a single channel, then squeeze to [3].
+    var slOp = newOp(okSlice)
+    let starts = m.addConst(tensor(@[1], @[int64(i)]))
+    let ends = m.addConst(tensor(@[1], @[int64(i + 1)]))
+    let axes = m.addConst(tensor(@[1], @[1'i64]))
+    let sq = newOp(okSqueeze)
+    let sqAxes = m.addConst(tensor(@[1], @[1'i64]))
+    discard idxT; discard axisAttr; discard slOp; discard sq
+    let sl = m.addNode(slOp, [x, starts, ends, axes])
+    parts.add m.addNode(sq, [sl, sqAxes])
+  let cc = m.addNode(newOp(okConcat), parts)
+  for n in m.nodes:
+    if n.op.kind == okConcat: n.op.axes = @[1]; n.op.hasAxes = true
+  m.addOutput(cc)
+  m.inferModelFacts()
+  let r = intoRunnable(m)
+  let xt = ones(dtF32, [3, 20])
+  let want = runModel(r.model, [xt])[0]
+  let st = spawnState(r)
+  for k in 0..<4:
+    let got = st.run([xt])[0]
+    doAssert got.shape == want.shape
+    doAssert got.allClose(want, 0.0, 0.0)
+  let p = profile(r, [xt], runs = 2, warmup = 1)
+  doAssert p.nodes.len > 0
 
 echo "core tests passed"
