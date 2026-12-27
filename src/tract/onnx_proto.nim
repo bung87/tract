@@ -1,5 +1,5 @@
 ## Minimal hand-written protobuf reader for the ONNX model format.
-import std/[strutils, os]
+import std/[strutils, os, tables]
 import errors, dtype, dim, tensor
 
 type
@@ -294,7 +294,8 @@ proc onnxDType*(code: int32): DType =
   of 14, 15: tractError("onnx: complex tensors are not supported")
   else: tractError("onnx: unsupported ONNX data type code " & $code)
 
-proc rawTensorToTensor(raw: RawTensor, baseDir: string): Tensor =
+proc rawTensorToTensor(raw: RawTensor, baseDir: string,
+                       extCache: var Table[string, string]): Tensor =
   let dt = onnxDType(raw.dataType)
   var shape = newSeq[int](raw.dims.len)
   for i, d in raw.dims:
@@ -322,7 +323,9 @@ proc rawTensorToTensor(raw: RawTensor, baseDir: string): Tensor =
     check(location.len > 0, "onnx: external tensor " & raw.name & " has no location")
     check(baseDir.len > 0, "onnx: external tensor data requires loading from a file path")
     let path = joinPath(baseDir, location)
-    let content = readFile(path)
+    if path notin extCache:
+      extCache[path] = readFile(path)
+    let content = extCache[path]
     if length < 0: length = content.len - offset
     check(offset >= 0 and length >= n * esz and offset + length <= content.len,
           "onnx: external tensor data out of bounds for " & raw.name)
@@ -404,9 +407,11 @@ proc rawTensorToTensor(raw: RawTensor, baseDir: string): Tensor =
 # AttributeProto
 # ---------------------------------------------------------------------------
 
-proc parseGraph(r: var PReader, baseDir: string): OnnxGraph
+proc parseGraph(r: var PReader, baseDir: string,
+                extCache: var Table[string, string]): OnnxGraph
 
-proc parseAttribute(r: var PReader, baseDir: string): OnnxAttribute =
+proc parseAttribute(r: var PReader, baseDir: string,
+                    extCache: var Table[string, string]): OnnxAttribute =
   var tensorPresent = false
   var rawT: RawTensor
   while r.pos < r.limit:
@@ -433,7 +438,7 @@ proc parseAttribute(r: var PReader, baseDir: string): OnnxAttribute =
     of 6:
       check(wire == 2, "onnx: malformed graph attribute")
       var sr = subReader(r)
-      let sub = parseGraph(sr, baseDir)
+      let sub = parseGraph(sr, baseDir, extCache)
       result.g = new(OnnxGraph)
       result.g[] = sub
       result.kind = oaGraph
@@ -459,7 +464,7 @@ proc parseAttribute(r: var PReader, baseDir: string): OnnxAttribute =
     else:
       skipField(r, wire)
   if tensorPresent:
-    result.t = rawTensorToTensor(rawT, baseDir)
+    result.t = rawTensorToTensor(rawT, baseDir, extCache)
     result.kind = oaTensor
   if result.kind == oaUndefined:
     # Some ancient producers omit the type discriminator.
@@ -468,7 +473,8 @@ proc parseAttribute(r: var PReader, baseDir: string): OnnxAttribute =
     elif result.strings.len > 0: result.kind = oaStrings
     elif result.s.len > 0: result.kind = oaString
 
-proc parseNodeProto(r: var PReader, baseDir: string): OnnxNode =
+proc parseNodeProto(r: var PReader, baseDir: string,
+                    extCache: var Table[string, string]): OnnxNode =
   while r.pos < r.limit:
     let (field, wire) = readTag(r)
     case field
@@ -479,7 +485,7 @@ proc parseNodeProto(r: var PReader, baseDir: string): OnnxNode =
     of 5:
       check(wire == 2, "onnx: malformed node attribute")
       var sr = subReader(r)
-      result.attrs.add parseAttribute(sr, baseDir)
+      result.attrs.add parseAttribute(sr, baseDir, extCache)
     of 6: skipField(r, wire)   # doc_string
     of 7: result.domain = readString(r)
     else: skipField(r, wire)
@@ -569,20 +575,21 @@ proc parseOperatorSetId(r: var PReader): tuple[domain: string, version: int64] =
       else: skipField(r, wire)
     else: skipField(r, wire)
 
-proc parseGraph(r: var PReader, baseDir: string): OnnxGraph =
+proc parseGraph(r: var PReader, baseDir: string,
+                extCache: var Table[string, string]): OnnxGraph =
   while r.pos < r.limit:
     let (field, wire) = readTag(r)
     case field
     of 1:
       check(wire == 2, "onnx: malformed node")
       var sr = subReader(r)
-      result.nodes.add parseNodeProto(sr, baseDir)
+      result.nodes.add parseNodeProto(sr, baseDir, extCache)
     of 2: result.name = readString(r)
     of 5:
       check(wire == 2, "onnx: malformed initializer")
       var sr = subReader(r)
       let raw = parseTensorProto(sr)
-      let t = rawTensorToTensor(raw, baseDir)
+      let t = rawTensorToTensor(raw, baseDir, extCache)
       result.initializers.add (raw.name, t)
     of 11:
       check(wire == 2, "onnx: malformed graph input")
@@ -611,6 +618,7 @@ proc parseOnnxModel*(data: string, baseDir = ""): OnnxModel =
   result.opsetVersion = 1
   result.opsetDomain = ""
   var graphPresent = false
+  var extCache = initTable[string, string]()
   var r = PReader(pos: 0, limit: data.len)
   if data.len > 0:
     r.data = cast[ptr UncheckedArray[char]](unsafeAddr data[0])
@@ -624,7 +632,7 @@ proc parseOnnxModel*(data: string, baseDir = ""): OnnxModel =
     of 7:
       check(wire == 2, "onnx: malformed graph")
       var sr = subReader(r)
-      result.graph = parseGraph(sr, baseDir)
+      result.graph = parseGraph(sr, baseDir, extCache)
       graphPresent = true
     of 8:
       check(wire == 2, "onnx: malformed opset import")
