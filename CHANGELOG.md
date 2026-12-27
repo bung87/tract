@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+## 0.6.0 - 2026-12-27
+
+- Worker pool supports overlapping parallel regions from multiple host
+  threads: each `parallelFor` publishes an independent reference-counted job
+  into a compact active-job table and workers claim chunks dynamically from
+  open jobs instead of serializing on a global dispatch lock. In a 4-session
+  concurrent workload this raised throughput ~78% and cut p95 model latency
+  ~59%, while keeping single-session MobileNetV2 latency unchanged.
+- Fix `setThreadCount` consistency and limits: values are clamped to `1..64`,
+  post-startup changes cap per-job worker participation immediately, and
+  thread count 1 runs serially on the calling thread.
+- Worker pool exception safety: exceptions from chunk callbacks stop the job,
+  wait until all workers have left it, and surface as `ValueError` on the
+  calling thread without killing worker threads or corrupting pool state.
+- Add `parallelRange(n, minGrain, fn, arg)` for fine-grained dynamically
+  claimed contiguous ranges, and use it for transpose kernels.
+- Fix `Loop` execution mutating shared subgraph `Node.facts` on each run:
+  per-iteration input facts are now kept local to the run.
+- Document that under default ORC non-atomic refcounts, a `Model`'s `Tensor`
+  references must stay on one thread unless compiled with `--mm:atomicArc`.
+
 ## 0.5.5 - 2026-12-27
 
 - Performance: cache external tensor data files per `parseOnnxModel` call so

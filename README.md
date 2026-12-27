@@ -51,7 +51,7 @@ To use it from another project, add it as a dependency in your `.nimble` file
 (or run `nimble develop` inside a checkout):
 
 ```nim
-requires "tract >= 0.5.5"
+requires "tract >= 0.6.0"
 ```
 
 ## Quick start
