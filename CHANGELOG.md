@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+## 0.5.3 - 2026-12-27
+
+- OpenBLAS thread management (`src/tract/sysblas.nim`):
+  - OpenBLAS now stays single-threaded throughout tract outer parallel regions
+    instead of restoring its process-wide default pool after every layer.
+    Direct main-thread `MatMul`/`Gemm` calls use one BLAS thread when tract is
+    multi-threaded, and the startup OpenBLAS default when tract is single-threaded.
+  - Target thread settings are cached instead of redundantly calling
+    `openblas_set_num_threads`; runtime `setThreadCount` changes are applied on
+    the next BLAS call. On Windows i7-12700F with OpenBLAS and no explicit
+    OpenBLAS environment settings, MobileNetV2 at default 20 threads improved
+    from ~8.14 ms to ~4.3–4.5 ms median.
+  - Explicit positive `OPENBLAS_NUM_THREADS`, `GOTO_NUM_THREADS` or
+    `OMP_NUM_THREADS` values take precedence. A requested value of 1 is also
+    enforced through `openblas_set_num_threads` because OpenMP builds can ignore
+    `OPENBLAS_NUM_THREADS`; other explicit values are left untouched, and outer
+    BLAS parallel bands run only when the effective OpenBLAS count is 1, avoiding
+    nested BLAS/tract thread pools. Accelerate's thread-local policy is unchanged.
+- Verification: all 6 test suites pass on Windows and WSL Linux with and without
+  OpenBLAS, under Nim 2.2.10 and 2.2.12, including OpenMP and pthread OpenBLAS
+  configurations and explicit environment thread settings.
+
 ## 0.5.2 - 2026-12-27
 
 - Performance: faster hand-written ONNX protobuf reader in
