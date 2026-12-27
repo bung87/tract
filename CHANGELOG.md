@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.8.0 - 2026-12-28
+
 - Operator profiling: new `profile.nim` exports `profile`, `profileModel`,
   `summarizeOps` and `formatProfile`, and `tools/tract_cli.nim` `bench` accepts
   `--profile` (`--top N`) to print per-operator and per-node mean latencies,
@@ -42,6 +44,17 @@
   stride 1/2 and scalar-broadcast cases. Added regression tests for zero-copy
   views, pool/in-place lifetimes, held outputs, protected view outputs,
   dynamic batch plans, >16-input nodes and broadcast kernels (1 and 4 threads).
+- PReLU optimization: scalar-slope and single-axis channel-broadcast fast
+  paths, with a branchless float32 sign-bit-select inner loop dispatched to
+  runtime AVX2+FMA targets (Base fallback elsewhere). Eliminates branch
+  misprediction and non-vectorized scalar loops on mixed-sign activations.
+- 2D MaxPool fast path (without indices) precomputing valid kernel-tap ranges
+  per output row/column, and constant-mode Pad fast path doing contiguous
+  block fills/copies instead of per-element coordinate decoding (supports
+  negative pads and multi-axis padding). On i7-12700F a face-landmarks model
+  cut MaxPool from ~7.6 ms to ~0.35 ms and Pad from ~4.0 ms to <0.05 ms; with
+  OpenBLAS loaded and branchless PReLU, 2-thread end-to-end median dropped
+  from ~11.1 ms to ~5.1 ms.
 
 ## 0.7.0 - 2026-12-27
 
