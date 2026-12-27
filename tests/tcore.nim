@@ -376,6 +376,65 @@ block:
     bad.addBytes(1, "\x80")  # continuation bit set at end of packed segment
     discard parseOnnxModel(modelWithTensor(bad))
 
+  proc kvEntry(k, v: string): string =
+    result.addBytes(1, k)
+    result.addBytes(2, v)
+
+  var extTensor = ""
+  extTensor.addTag(1, 0); extTensor.addVarint(2)
+  extTensor.addTag(2, 0); extTensor.addVarint(1)
+  extTensor.addBytes(13, kvEntry("location", "weights.bin"))
+  extTensor.addBytes(13, kvEntry("offset", "4"))
+  extTensor.addBytes(13, kvEntry("length", "8"))
+  extTensor.addBytes(8, "w_external")
+  extTensor.addTag(14, 0); extTensor.addVarint(1)
+  var extGraph = ""
+  extGraph.addBytes(5, extTensor)
+  var externalModel = ""
+  externalModel.addTag(1, 0); externalModel.addVarint(8)
+  externalModel.addBytes(7, extGraph)
+
+  var plainGraph = ""
+  var plainModel = ""
+  plainModel.addTag(1, 0); plainModel.addVarint(8)
+  plainModel.addBytes(7, plainGraph)
+
+  let extDir = getTempDir() / ("tract_external_data_" & $getCurrentProcessId())
+  let oldCwd = getCurrentDir()
+  createDir(extDir)
+  proc checkExternalTensor(om: OnnxModel) =
+    doAssert om.graph.initializers.len == 1
+    doAssert toSeq[float32](om.graph.initializers[0][1]) == @[3.5'f32, -2.25'f32]
+
+  try:
+    writeFile(extDir / "weights.bin",
+              "XXXX" & f32LeBytes([3.5'f32, -2.25'f32]) & "tail")
+    let modelPath = extDir / "model.onnx"
+    writeFile(modelPath, externalModel)
+
+    checkExternalTensor(loadOnnxModel(modelPath.replace(DirSep, '/')))
+
+    when defined(windows):
+      doAssert modelPath.rfind(DirSep) >= 0
+      checkExternalTensor(loadOnnxModel(modelPath))
+      checkExternalTensor(parseOnnxBuffer(externalModel, modelPath).onnx)
+
+    checkExternalTensor(parseOnnxBuffer(externalModel, modelPath).onnx)
+
+    setCurrentDir(extDir)
+    checkExternalTensor(loadOnnxModel("model.onnx"))
+    checkExternalTensor(parseOnnxBuffer(externalModel, "model.onnx").onnx)
+    setCurrentDir(oldCwd)
+
+    doAssert parseOnnxBuffer(plainModel, "/model.onnx").onnx.baseDir.len > 0
+    expectError("external tensor data without a baseDir or model name"):
+      discard parseOnnxModel(externalModel)
+    expectError("external tensor data buffer without name"):
+      discard parseOnnxBuffer(externalModel)
+  finally:
+    setCurrentDir(oldCwd)
+    removeDir(extDir)
+
 # --- OpenBLAS thread policy --------------------------------------------------
 import tract/sysblas
 

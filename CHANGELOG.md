@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Fix ONNX external tensor data resolution on Windows backslash paths, bare
+  relative filenames in the current directory, and root-level model paths by
+  using `std/os.parentDir` for `loadOnnxModel` and named `parseOnnxBuffer` input.
+
 ## 0.5.4 - 2026-12-27
 
 - Packaging: tract is now a library-only package. Removed the `bin` declaration

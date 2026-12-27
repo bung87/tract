@@ -602,9 +602,7 @@ proc parseGraph(r: var PReader, baseDir: string): OnnxGraph =
       skipField(r, wire)
 
 proc separateDir(path: string): string =
-  let idx = path.rfind('/')
-  if idx >= 0: path[0 ..< idx]
-  else: ""
+  parentDir(path)
 
 proc parseOnnxModel*(data: string, baseDir = ""): OnnxModel =
   ## Parse a serialized ONNX ModelProto. `baseDir` is used to resolve external

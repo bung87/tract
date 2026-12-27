@@ -1,7 +1,7 @@
 ## ONNX importer: turns a parsed `OnnxModel` into the typed `Model` graph and
 ## exposes an `InferenceModel` with a tract-like API (`set_input_fact`,
 ## `analyse`, `into_model`).
-import std/[tables, strutils, sets]
+import std/[tables, strutils, sets, os]
 import errors, dtype, tensor, fact, op, model, onnx_proto, runtime
 
 type
@@ -849,8 +849,9 @@ proc parseOnnxBuffer*(data: string, name = ""): InferenceModel =
   ## Parse a serialized ONNX model held in memory. `name` is an optional
   ## file name used to resolve external tensor data.
   var baseDir = ""
-  let idx = name.rfind('/')
-  if idx > 0: baseDir = name[0 ..< idx]
+  if name.len > 0:
+    baseDir = parentDir(name)
+    if baseDir.len == 0: baseDir = "."
   wrap(parseOnnxModel(data, baseDir))
 
 proc loadOnnx*(path: string): InferenceModel = load(path)
