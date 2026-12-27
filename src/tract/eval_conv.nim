@@ -1489,6 +1489,75 @@ proc evalMaxPool*(op: Op, inputs: openArray[Tensor], nOutputs: int): seq[Tensor]
   var idxp: Tensor = nil
   if wantIdx: idxp = newTensorRaw(dtI64, outShape)
   let kNum = prodInts(kernel)
+  if spatial == 2 and not wantIdx:
+    let outH = spec.outSp[0]
+    let outW = spec.outSp[1]
+    let inH = inSp[0]
+    let inW = inSp[1]
+    let kh = kernel[0]
+    let kw = kernel[1]
+    let sh = strides[0]
+    let sw = strides[1]
+    let dh = dilations[0]
+    let dw = dilations[1]
+    var rowK0 = newSeq[int](outH)
+    var rowK1 = newSeq[int](outH)
+    var rowYBase = newSeq[int](outH)
+    var colK0 = newSeq[int](outW)
+    var colK1 = newSeq[int](outW)
+    var colXBase = newSeq[int](outW)
+    for oy in 0 ..< outH:
+      let startY = oy * sh - spec.padB[0]
+      rowYBase[oy] = startY
+      var k0 = 0
+      if startY < 0: k0 = min(kh, (-startY + dh - 1) div dh)
+      var k1 = kh
+      if startY + (kh - 1) * dh >= inH:
+        k1 = (if startY >= inH: 0 else: (inH - 1 - startY) div dh + 1)
+      rowK0[oy] = max(0, k0)
+      rowK1[oy] = min(kh, max(0, k1))
+    for ox in 0 ..< outW:
+      let startX = ox * sw - spec.padB[1]
+      colXBase[ox] = startX
+      var k0 = 0
+      if startX < 0: k0 = min(kw, (-startX + dw - 1) div dw)
+      var k1 = kw
+      if startX + (kw - 1) * dw >= inW:
+        k1 = (if startX >= inW: 0 else: (inW - 1 - startX) div dw + 1)
+      colK0[ox] = max(0, k0)
+      colK1[ox] = min(kw, max(0, k1))
+    withNumericType(dt):
+      let xp = cast[ptr UncheckedArray[Elem]](addr x.data[0])
+      let op64 = cast[ptr UncheckedArray[Elem]](addr outp.data[0])
+      let planeCount = N * C
+      for p in 0 ..< planeCount:
+        let planeInBase = p * inSpNum
+        let planeOutBase = p * outSpNum
+        for oy in 0 ..< outH:
+          let ky0 = rowK0[oy]
+          let ky1 = rowK1[oy]
+          let yBase = planeInBase + rowYBase[oy] * inW
+          let outRow = planeOutBase + oy * outW
+          for ox in 0 ..< outW:
+            var best: Elem
+            when Elem is SomeFloat: best = Elem(-Inf) else: best = low(Elem)
+            let kx0 = colK0[ox]
+            let kx1 = colK1[ox]
+            let xBase = colXBase[ox]
+            if dw == 1:
+              for ky in ky0 ..< ky1:
+                let rowOff = yBase + ky * dh * inW + xBase
+                for kx in kx0 ..< kx1:
+                  let v = xp[rowOff + kx]
+                  if v > best: best = v
+            else:
+              for ky in ky0 ..< ky1:
+                let rowOff = yBase + ky * dh * inW + xBase
+                for kx in kx0 ..< kx1:
+                  let v = xp[rowOff + kx * dw]
+                  if v > best: best = v
+            op64[outRow + ox] = best
+    return (if outDt != dt: @[outp.convertTo(outDt)] else: @[outp])
   withNumericType(dt):
     let xp = cast[ptr UncheckedArray[Elem]](addr x.data[0])
     let op64 = cast[ptr UncheckedArray[Elem]](addr outp.data[0])

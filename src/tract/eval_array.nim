@@ -515,6 +515,31 @@ proc reflectIndex(p: int, dim: int): int =
   if m >= dim: m = period - m
   m
 
+proc fillPattern(dst: ptr byte, totalBytes, esz: int, pat: array[8, byte]) =
+  case esz
+  of 1:
+    let p = cast[ptr UncheckedArray[byte]](dst)
+    for i in 0 ..< totalBytes: p[i] = pat[0]
+  of 2:
+    var v: uint16
+    copyMem(addr v, unsafeAddr pat[0], 2)
+    let p = cast[ptr UncheckedArray[uint16]](dst)
+    for i in 0 ..< totalBytes div 2: p[i] = v
+  of 4:
+    var v: uint32
+    copyMem(addr v, unsafeAddr pat[0], 4)
+    let p = cast[ptr UncheckedArray[uint32]](dst)
+    for i in 0 ..< totalBytes div 4: p[i] = v
+  of 8:
+    var v: uint64
+    copyMem(addr v, unsafeAddr pat[0], 8)
+    let p = cast[ptr UncheckedArray[uint64]](dst)
+    for i in 0 ..< totalBytes div 8: p[i] = v
+  else:
+    let p = cast[ptr UncheckedArray[byte]](dst)
+    for i in 0 ..< totalBytes div esz:
+      for b in 0 ..< esz: p[i * esz + b] = pat[b]
+
 proc evalPad*(op: Op, inputs: openArray[Tensor]): Tensor =
   let x = inputs[0]
   let rank = x.shape.len
@@ -558,6 +583,67 @@ proc evalPad*(op: Op, inputs: openArray[Tensor]): Tensor =
     constRaw = cv.getRawVal(0)
   if mode == "constant":
     for b in 0..<esz: constBytes[b] = byte((constRaw shr (8 * b)) and 0xFF)
+    var lastPadAx = -1
+    for ax in 0..<rank:
+      if padB[ax] != 0 or padE[ax] != 0: lastPadAx = ax
+    if lastPadAx < 0:
+      copyMem(addr dst[0], addr src[0], n * esz)
+      return result
+    var inner = 1
+    for ax in lastPadAx + 1 ..< rank: inner *= outShape[ax]
+    var outer = 1
+    for ax in 0 ..< lastPadAx: outer *= outShape[ax]
+    let srcDim = x.shape[lastPadAx]
+    let outDim = outShape[lastPadAx]
+    var segP = newSeqOfCap[int](srcDim + 1)
+    var segLen = newSeqOfCap[int](srcDim + 1)
+    var p = 0
+    while p < outDim:
+      let sc = p - padB[lastPadAx]
+      if sc >= 0 and sc < srcDim:
+        let startP = p
+        while p < outDim:
+          let sc2 = p - padB[lastPadAx]
+          if sc2 < 0 or sc2 >= srcDim: break
+          inc p
+        segP.add startP
+        segLen.add p - startP
+      else:
+        inc p
+    let rowBytes = outDim * inner * esz
+    let innerBytes = inner * esz
+    var oCoords = newSeq[int](lastPadAx)
+    for o in 0 ..< outer:
+      let baseOff = o * rowBytes
+      var rem = o
+      for ax in countdown(lastPadAx - 1, 0):
+        oCoords[ax] = rem mod outShape[ax]
+        rem = rem div outShape[ax]
+      var srcOff = 0
+      var outerValid = true
+      for ax in 0 ..< lastPadAx:
+        let sc = oCoords[ax] - padB[ax]
+        if sc < 0 or sc >= x.shape[ax]:
+          outerValid = false
+          break
+        srcOff += sc * inStr[ax]
+      if not outerValid or segP.len == 0:
+        fillPattern(addr dst[baseOff], rowBytes, esz, constBytes)
+        continue
+      var curP = 0
+      for s in 0 ..< segP.len:
+        let p0 = segP[s]
+        if p0 > curP:
+          fillPattern(addr dst[baseOff + curP * innerBytes],
+                      (p0 - curP) * innerBytes, esz, constBytes)
+        let sElemOff = (srcOff + (p0 - padB[lastPadAx]) * inner) * esz
+        copyMem(addr dst[baseOff + p0 * innerBytes], addr src[sElemOff],
+                segLen[s] * innerBytes)
+        curP = p0 + segLen[s]
+      if curP < outDim:
+        fillPattern(addr dst[baseOff + curP * innerBytes],
+                    (outDim - curP) * innerBytes, esz, constBytes)
+    return result
   var coords = newSeq[int](rank)
   for i in 0..<n:
     decodeCoords(i, outShape, coords)

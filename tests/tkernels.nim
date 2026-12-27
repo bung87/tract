@@ -504,3 +504,56 @@ block:
   let out2 = evalOp(op, [a, b], 1, wrongDst)[0]
   doAssert cast[pointer](out2) != cast[pointer](wrongDst)
   doAssert wrongDst.shape == @[2, 6]
+
+block:
+  # 2D MaxPool fast path with asymmetric padding, dilation and ceilMode.
+  let x = fromSlice[float32]([1, 1, 5, 6], randVec(30, 777))
+  var op = newOp(okMaxPool)
+  op.kernelShape = @[3, 2]
+  op.strides = @[2, 2]
+  op.dilations = @[2, 1]
+  op.pads = @[1, 2, 1, 0]
+  op.ceilMode = true
+  let got = evalOp(op, [x], 1)[0]
+  let xs = toSeq[float32](x)
+  let H = 5
+  let W = 6
+  let oH = got.shape[2]
+  let oW = got.shape[3]
+  var want: seq[float64]
+  for oy in 0 ..< oH:
+    for ox in 0 ..< oW:
+      var best = -Inf
+      for ky in 0 ..< 3:
+        for kx in 0 ..< 2:
+          let iy = oy * 2 - 1 + ky * 2
+          let ix = ox * 2 - 2 + kx
+          if iy >= 0 and iy < H and ix >= 0 and ix < W:
+            best = max(best, xs[iy * W + ix])
+      want.add best
+  checkClose(got.toFloats(), want, 0.0, "MaxPool2D dilated padded")
+
+block:
+  # Constant Pad fast path: negative pads (crop), multi-axis pads, non-zero fill.
+  var xvals = newSeq[float32](24)
+  for i in 0 ..< 24: xvals[i] = float32(i + 1)
+  let x = fromSlice[float32]([2, 3, 4], xvals)
+  var op = newOp(okPad)
+  op.mode = "constant"
+  let pv = fromSlice[int64]([6], @[int64(-1), 2, 1, 1, 0, -2])
+  let cv = scalar(-3.5'f32)
+  let got = evalOp(op, [x, pv, cv], 1)[0]
+  doAssert got.shape == @[2, 5, 3]
+  var want: seq[float64]
+  let pb = [-1, 2, 1]
+  for on in 0 ..< 2:
+    for oc in 0 ..< 5:
+      for ow in 0 ..< 3:
+        let sn = on - pb[0]
+        let sc = oc - pb[1]
+        let sw = ow - pb[2]
+        if sn >= 0 and sn < 2 and sc >= 0 and sc < 3 and sw >= 0 and sw < 4:
+          want.add float64(xvals[(sn * 3 + sc) * 4 + sw])
+        else:
+          want.add -3.5
+  checkClose(got.toFloats(), want, 0.0, "Pad negative and multi-axis")
