@@ -376,4 +376,50 @@ block:
     bad.addBytes(1, "\x80")  # continuation bit set at end of packed segment
     discard parseOnnxModel(modelWithTensor(bad))
 
+# --- OpenBLAS thread policy --------------------------------------------------
+import tract/sysblas
+
+block:
+  let initialObThreads = sysBlasOpenBlasThreads()
+  if initialObThreads >= 0:
+    let explicitObThreads = getEnv("OPENBLAS_NUM_THREADS").len > 0 or
+                            getEnv("GOTO_NUM_THREADS").len > 0 or
+                            getEnv("OMP_NUM_THREADS").len > 0
+    let savedTractThreads = threadCount()
+    if explicitObThreads:
+      doAssert sysBlasHasThreadControl() == (initialObThreads == 1)
+      sysBlasPrepareMainThread(2)
+      doAssert sysBlasOpenBlasThreads() == initialObThreads
+      let explicitToken = sysBlasBeginParallel()
+      doAssert sysBlasOpenBlasThreads() == initialObThreads
+      sysBlasEndParallel(explicitToken)
+      doAssert sysBlasOpenBlasThreads() == initialObThreads
+      sysBlasPrepareMainThread(savedTractThreads)
+      doAssert sysBlasOpenBlasThreads() == initialObThreads
+    else:
+      doAssert sysBlasHasThreadControl()
+      setThreadCount(1)
+      sysBlasPrepareMainThread(threadCount())
+      let defaultObThreads = sysBlasOpenBlasThreads()
+      doAssert defaultObThreads >= 1
+
+      setThreadCount(2)
+      sysBlasPrepareMainThread(threadCount())
+      doAssert sysBlasOpenBlasThreads() == 1
+      let parallelToken = sysBlasBeginParallel()
+      doAssert sysBlasOpenBlasThreads() == 1
+      sysBlasEndParallel(parallelToken)
+      doAssert sysBlasOpenBlasThreads() == 1
+
+      setThreadCount(1)
+      sysBlasPrepareMainThread(threadCount())
+      doAssert sysBlasOpenBlasThreads() == defaultObThreads
+      let serialConvToken = sysBlasBeginParallel()
+      doAssert sysBlasOpenBlasThreads() == 1
+      sysBlasEndParallel(serialConvToken)
+      doAssert sysBlasOpenBlasThreads() == 1
+
+      setThreadCount(savedTractThreads)
+      sysBlasPrepareMainThread(threadCount())
+
 echo "core tests passed"

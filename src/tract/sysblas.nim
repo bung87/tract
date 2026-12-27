@@ -6,11 +6,17 @@
 ## `-d:tractNoBlas`. Generic `libblas.so*` is only accepted when backed by
 ## OpenBLAS so reference Netlib BLAS is never selected. For outer parallelFor
 ## regions use `sysBlasBeginParallel` / `sysBlasWorkerSingleThread` /
-## `sysBlasEndParallel` to run single-threaded BLAS per worker and restore the
-## previous threading policy on the calling thread afterwards.
+## `sysBlasEndParallel`. OpenBLAS stays single-threaded throughout outer
+## parallel work instead of restoring its process-wide pool after every layer.
+## Direct main-thread calls use one BLAS thread when tract is parallel and the
+## startup OpenBLAS default when tract is single-threaded. Explicit positive
+## `OPENBLAS_NUM_THREADS`, `GOTO_NUM_THREADS` or `OMP_NUM_THREADS` settings take
+## precedence; a requested value of 1 is enforced through OpenBLAS because
+## OpenMP builds can ignore the OPENBLAS environment variable. Accelerate keeps
+## its thread-local save/restore behavior.
 
-when defined(posix) and not defined(tractNoBlas):
-  import std/strutils
+when not defined(tractNoBlas):
+  import std/[os, strutils]
 
 type
   CblasSgemmProc = proc(order: cint, transa, transb: cint, m, n, k: cint,
@@ -43,8 +49,26 @@ var
   gBlasGetThreading: BlasGetThreadingProc = nil
   gObSetThreads: ObSetThreadsProc = nil
   gObGetThreads: ObGetThreadsProc = nil
+  gObDefaultThreads = 1
+  gObLastThreads = 0
+  gObExplicitThreads = false
+  gObPinSingle = false
 
 when not defined(tractNoBlas):
+  proc positiveThreadsEnv(name: string): int =
+    let value = getEnv(name).strip()
+    if value.len == 0: return 0
+    try:
+      result = parseInt(value)
+    except ValueError:
+      result = 0
+    if result < 1: result = 0
+
+  proc explicitOpenBlasThreads(): int =
+    for name in ["OPENBLAS_NUM_THREADS", "GOTO_NUM_THREADS", "OMP_NUM_THREADS"]:
+      let value = positiveThreadsEnv(name)
+      if value > 0: return value
+    return 0
   when defined(windows):
     import std/dynlib
     proc tryOpenBlas(name: string): pointer =
@@ -113,6 +137,18 @@ when not defined(tractNoBlas):
         gSystemBlasPtr = dlsym(handle, "cblas_sgemm")
         gSystemSgemvPtr = dlsym(handle, "cblas_sgemv")
       gSysBlasKind = kind
+      if kind == sbOpenBlas:
+        gObDefaultThreads = max(1, int(gObGetThreads()))
+        let explicitThreads = explicitOpenBlasThreads()
+        if explicitThreads == 1:
+          gObPinSingle = true
+          gObSetThreads(1.cint)
+          gObLastThreads = 1
+        elif explicitThreads > 1:
+          gObExplicitThreads = true
+          gObLastThreads = max(1, int(gObGetThreads()))
+        else:
+          gObLastThreads = gObDefaultThreads
 
 proc systemBlasAvailable*(): bool {.inline, gcsafe.} =
   gSystemBlasPtr != nil
@@ -121,8 +157,32 @@ proc systemSgemvAvailable*(): bool {.inline, gcsafe.} =
   gSystemSgemvPtr != nil
 
 proc sysBlasHasThreadControl*(): bool {.inline, gcsafe.} =
-  ## True when outer parallelFor loops can force single-threaded BLAS calls.
-  gSysBlasKind in {sbOpenBlas, sbAccelerate}
+  ## True when outer parallelFor work can safely run with single-threaded BLAS.
+  ## Explicit values other than 1 are not rewritten: BLAS stays on the main
+  ## thread unless OpenBLAS's effective thread count is already 1.
+  if gSysBlasKind == sbAccelerate: return true
+  if gSysBlasKind != sbOpenBlas: return false
+  if gObPinSingle or not gObExplicitThreads: return true
+  result = gObGetThreads() == 1
+
+proc sysBlasOpenBlasThreads*(): int {.gcsafe.} =
+  ## Current OpenBLAS thread count, or -1 when the backend is not OpenBLAS.
+  if gObGetThreads != nil: int(gObGetThreads()) else: -1
+
+proc setOpenBlasThreads(target: int) {.inline, gcsafe.} =
+  let actualTarget = if gObPinSingle: 1 else: target
+  if gSysBlasKind != sbOpenBlas or gObExplicitThreads or
+      gObLastThreads == actualTarget:
+    return
+  if gObGetThreads() != actualTarget.cint:
+    gObSetThreads(actualTarget.cint)
+  gObLastThreads = actualTarget
+
+proc sysBlasPrepareMainThread*(tractThreads: int) {.inline, gcsafe.} =
+  ## Applies the OpenBLAS policy before a direct main-thread GEMM/GEMV call.
+  ## Also picks up tract thread-count changes made since the previous call.
+  ## Outer parallel regions must use `sysBlasBeginParallel` instead.
+  setOpenBlasThreads(if tractThreads > 1: 1 else: gObDefaultThreads)
 
 proc sysSgemmRowMajorLd*(m, n, k: int, a, b, c: pointer,
                          lda, ldb, ldc: int,
@@ -154,11 +214,12 @@ proc sysSgemvRowMajor*(matrixRows, matrixCols: int, a, x, y: pointer,
 proc sysBlasBeginParallel*(): int {.gcsafe.} =
   ## Called on the main thread before dispatching outer parallelFor work.
   ## Returns an opaque token for `sysBlasEndParallel` (-1 if unsupported).
+  ## OpenBLAS remains single-threaded after the region; Accelerate restores
+  ## the calling thread's previous mode in `sysBlasEndParallel`.
   case gSysBlasKind
   of sbOpenBlas:
-    let prev = gObGetThreads()
-    if prev != 1: gObSetThreads(1.cint)
-    result = prev
+    setOpenBlasThreads(1)
+    result = 0
   of sbAccelerate:
     let prev = gBlasGetThreading()
     discard gBlasSetThreading(1.cuint)
@@ -172,10 +233,12 @@ proc sysBlasWorkerSingleThread*() {.inline, gcsafe.} =
     discard gBlasSetThreading(1.cuint)
 
 proc sysBlasEndParallel*(token: int) {.gcsafe.} =
-  ## Restores the threading mode saved by `sysBlasBeginParallel` on main thread.
+  ## Restores the calling thread's Accelerate mode saved on entry. OpenBLAS is
+  ## intentionally left single-threaded until a direct main-thread call or an
+  ## explicit environment setting selects a different policy.
   case gSysBlasKind
   of sbOpenBlas:
-    if token > 0 and token != 1: gObSetThreads(token.cint)
+    discard
   of sbAccelerate:
     if token >= 0: discard gBlasSetThreading(token.cuint)
   else:

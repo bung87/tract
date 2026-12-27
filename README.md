@@ -199,10 +199,19 @@ avoiding slow reference Netlib BLAS. On Windows OpenBLAS is loaded from
 `openblas_set_num_threads` thread control for outer worker bands). 64-bit
 integer OpenBLAS builds (`libopenblas64_`) are not loaded by the 32-bit CBLAS
 interface.
-`OPENBLAS_NUM_THREADS` controls OpenBLAS thread count (Accelerate uses its own
-policy or `BLASSetThreading`). Batched BLAS MatMul runs on our worker pool with
-single-threaded BLAS per worker (restoring the previous policy on the main
-thread afterwards). Vector MatMul (`M=1` or `N=1`) uses `cblas_sgemv` (or a
+OpenBLAS threading follows tract's execution mode: outer parallel bands and
+convolution slices keep it single-threaded, while direct main-thread GEMM/GEMV
+calls use one thread when tract has multiple workers and the startup OpenBLAS
+default when tract is single-threaded. The policy is reapplied on the next BLAS
+call after `setThreadCount`. Explicit `OPENBLAS_NUM_THREADS`,
+`GOTO_NUM_THREADS` or `OMP_NUM_THREADS` settings take precedence. A positive
+setting other than 1 is left untouched and outer BLAS parallel bands run only
+when OpenBLAS's effective thread count is 1; a requested value of 1 is enforced
+through `openblas_set_num_threads` as well, because OpenMP builds can ignore
+`OPENBLAS_NUM_THREADS`. Accelerate uses its own policy or `BLASSetThreading`;
+batched BLAS MatMul runs on our worker pool with single-threaded BLAS per
+worker and restores the previous Accelerate policy on the main thread
+afterwards. Vector MatMul (`M=1` or `N=1`) uses `cblas_sgemv` (or a
 parallel pure-Nim GEMV without BLAS). Without BLAS, `MatMul`/`Gemm` fall back
 to parallel, cache-panel-blocked 4x16 SIMD FMA tiles with fused bias/GELU
 epilogue. On x86 (gcc/clang) pure-Nim `MatMul`/`Gemm` and 1x1/im2col conv 4x16

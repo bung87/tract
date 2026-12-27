@@ -1677,6 +1677,7 @@ proc matMulAll[T](a, b, outp: Tensor, M, N, K: int, aWasVec, bWasVec: bool,
           break mmBody
       when not defined(tractNoBlas):
         if systemBlasAvailable():
+          sysblas.sysBlasPrepareMainThread(nt)
           if (M == 1 or N == 1) and systemSgemvAvailable():
             if batchCount > 1 and nt > 1 and sysblas.sysBlasHasThreadControl() and perMatrixMacs >= 65_536:
               var job = SysBatchJob(ap: ap, bp: bp, op: op32,
@@ -1926,6 +1927,7 @@ proc evalGemm*(op: Op, inputs: openArray[Tensor]): Tensor =
       computedByBlas = true
     when not defined(tractNoBlas):
       if not computedByBlas and systemBlasAvailable():
+        sysblas.sysBlasPrepareMainThread(threadCount())
         for bi in 0 ..< batchCount:
           sysblas.sysSgemmRowMajor(M, N, K, addr ap[bi * aMatElems], bp,
                                    addr dp[bi * M * N], op.transA, op.transB,
