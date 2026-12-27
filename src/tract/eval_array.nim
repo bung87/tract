@@ -181,11 +181,8 @@ proc transposeBlocksBand(j: ptr TransposeBlocksJob, o0, o1: int) =
           coords[ax] = 0
           inBlockOff -= over * j.inOuterStrides[ax]
 
-proc transposeBlocksChunk(arg: pointer, chunk, nChunks: int) {.nimcall, gcsafe.} =
-  let j = cast[ptr TransposeBlocksJob](arg)
-  let o0 = (chunk * j.outerBlocks) div nChunks
-  let o1 = ((chunk + 1) * j.outerBlocks) div nChunks
-  transposeBlocksBand(j, o0, o1)
+proc transposeBlocksRange(arg: pointer, lo, hi: int) {.nimcall, gcsafe.} =
+  transposeBlocksBand(cast[ptr TransposeBlocksJob](arg), lo, hi)
 
 const T2DTile = 32
 
@@ -208,21 +205,15 @@ proc transpose2DChunkBody[T](j: ptr Transpose2DJob[T], trA, trB: int) =
         for r in r0 ..< r1:
           j.dst[dstBase + r] = j.src[r * cols + c]
 
-proc transpose2DChunk[T](arg: pointer, chunk, nChunks: int) {.nimcall, gcsafe.} =
-  let j = cast[ptr Transpose2DJob[T]](arg)
-  let totalTiles = (j.rows + T2DTile - 1) div T2DTile
-  let trA = (chunk * totalTiles) div nChunks
-  let trB = ((chunk + 1) * totalTiles) div nChunks
-  transpose2DChunkBody[T](j, trA, trB)
+proc transpose2DRange[T](arg: pointer, lo, hi: int) {.nimcall, gcsafe.} =
+  transpose2DChunkBody[T](cast[ptr Transpose2DJob[T]](arg), lo, hi)
 
 proc transpose2DF32(src, dst: ptr UncheckedArray[float32], rows, cols: int) =
   var job = Transpose2DJob[float32](src: src, dst: dst, rows: rows, cols: cols)
   let totalTiles = (rows + T2DTile - 1) div T2DTile
   if rows * cols >= 262_144 and totalTiles >= 4 and threadCount() > 1:
-    let nChunks = min(totalTiles, threadCount())
-    if nChunks > 1:
-      parallelFor(nChunks, transpose2DChunk[float32], addr job)
-      return
+    parallelRange(totalTiles, 4, transpose2DRange[float32], addr job)
+    return
   transpose2DChunkBody[float32](addr job, 0, totalTiles)
 
 type TransposeGenericJob = object
@@ -269,11 +260,8 @@ proc transposeGenericRange(j: ptr TransposeGenericJob, i0, i1: int) =
         idx[ax] = 0
         inOff -= over * j.inStrPerm[ax]
 
-proc transposeGenericChunk(arg: pointer, chunk, nChunks: int) {.nimcall, gcsafe.} =
-  let j = cast[ptr TransposeGenericJob](arg)
-  let i0 = (chunk * j.n) div nChunks
-  let i1 = ((chunk + 1) * j.n) div nChunks
-  transposeGenericRange(j, i0, i1)
+proc transposeGenericRangeCb(arg: pointer, lo, hi: int) {.nimcall, gcsafe.} =
+  transposeGenericRange(cast[ptr TransposeGenericJob](arg), lo, hi)
 
 proc evalTranspose*(op: Op, inputs: openArray[Tensor]): Tensor =
   let x = inputs[0]
@@ -319,10 +307,8 @@ proc evalTranspose*(op: Op, inputs: openArray[Tensor]): Tensor =
       outOuterShape: (if outerCount > 0: cast[ptr UncheckedArray[int]](addr outOuterShape[0]) else: nil),
       inOuterStrides: (if outerCount > 0: cast[ptr UncheckedArray[int]](addr inOuterStrides[0]) else: nil))
     if outerBlocks >= 16 and n >= 262_144 and threadCount() > 1:
-      let nChunks = min(outerBlocks div 8, threadCount())
-      if nChunks > 1:
-        parallelFor(nChunks, transposeBlocksChunk, addr job)
-        return
+      parallelRange(outerBlocks, 8, transposeBlocksRange, addr job)
+      return
     transposeBlocksBand(addr job, 0, outerBlocks)
     return
 
@@ -343,10 +329,8 @@ proc evalTranspose*(op: Op, inputs: openArray[Tensor]): Tensor =
       outShape: cast[ptr UncheckedArray[int]](addr outShapeArr[0]),
       inStrPerm: cast[ptr UncheckedArray[int]](addr inStrPerm[0]))
     if n >= 262_144 and threadCount() > 1:
-      let nChunks = min(threadCount(), max(2, n div 65_536))
-      if nChunks > 1:
-        parallelFor(nChunks, transposeGenericChunk, addr job)
-        return
+      parallelRange(n, 32_768, transposeGenericRangeCb, addr job)
+      return
     transposeGenericRange(addr job, 0, n)
     return
 

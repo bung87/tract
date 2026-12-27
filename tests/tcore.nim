@@ -273,6 +273,90 @@ when compileOption("threads"):
       joinThread(threads[i])
     for c in ctxs: doAssert c.bad == 0, "concurrent parallelFor jobs interfered"
 
+  # setThreadCount after pool startup caps per-job concurrency immediately.
+  block:
+    type ConcTrack = object
+      active, maxActive, calls: Atomic[int]
+
+    proc slowChunk(arg: pointer, c, nc: int) {.nimcall, gcsafe.} =
+      let t = cast[ptr ConcTrack](arg)
+      let cur = t.active.fetchAdd(1, moRelaxed) + 1
+      var m = t.maxActive.load(moRelaxed)
+      while cur > m:
+        if t.maxActive.compareExchange(m, cur, moRelaxed):
+          break
+      stdos.sleep(2)
+      discard t.active.fetchSub(1, moRelaxed)
+      discard t.calls.fetchAdd(1, moRelaxed)
+
+    let savedThreads = threadCount()
+    if savedThreads >= 2:
+      setThreadCount(2)
+      doAssert threadCount() == 2
+      var tr: ConcTrack
+      parallelFor(8, slowChunk, addr tr)
+      doAssert tr.calls.load() == 8
+      doAssert tr.maxActive.load() <= 2, "parallelFor exceeded requested thread count"
+      doAssert tr.maxActive.load() >= 1
+
+      setThreadCount(1)
+      var tr1: ConcTrack
+      parallelFor(8, slowChunk, addr tr1)
+      doAssert tr1.calls.load() == 8
+      doAssert tr1.maxActive.load() == 1
+    setThreadCount(savedThreads)
+    setThreadCount(100_000)
+    doAssert threadCount() <= 64, "setThreadCount must clamp oversized values"
+    setThreadCount(savedThreads)
+
+  # parallelRange covers every index exactly once for varied grain sizes.
+  block:
+    proc rangeCountProc(arg: pointer, lo, hi: int) {.nimcall, gcsafe.} =
+      let arr = cast[ptr UncheckedArray[Atomic[int]]](arg)
+      for i in lo ..< hi:
+        discard arr[i].fetchAdd(1, moRelaxed)
+
+    for (n, grain) in [(0, 4), (1, 1), (17, 1), (1000, 7), (513, 100_000), (4096, 128)]:
+      var counts = newSeq[Atomic[int]](max(1, n))
+      for i in 0 ..< max(1, n): counts[i].store(0)
+      parallelRange(n, grain, rangeCountProc, cast[pointer](addr counts[0]))
+      for i in 0 ..< n:
+        doAssert counts[i].load() == 1, "parallelRange index not covered exactly once"
+      for i in n ..< max(1, n):
+        doAssert counts[i].load() == 0
+
+  # Callback exception: workers must all leave before return/unwind, and pool
+  # remains usable for subsequent jobs without stale writes into stack context.
+  block:
+    type ThrowCtx = object
+      afterReturn, returned: Atomic[int]
+
+    proc throwingChunk(arg: pointer, c, nc: int) {.nimcall, gcsafe.} =
+      let t = cast[ptr ThrowCtx](arg)
+      if t.returned.load(moAcquire) != 0:
+        discard t.afterReturn.fetchAdd(1, moRelaxed)
+      if c == 5:
+        raise newException(ValueError, "chunk failure")
+      stdos.sleep(1)
+
+    var ctx: ThrowCtx
+    var caught = false
+    try:
+      parallelFor(24, throwingChunk, addr ctx)
+    except ValueError:
+      caught = true
+    doAssert caught, "parallelFor must propagate callback exceptions to caller"
+    ctx.returned.store(1, moRelease)
+    stdos.sleep(20)
+    doAssert ctx.afterReturn.load(moRelaxed) == 0, "workers still running after parallelFor exit"
+
+    var okCounts = newSeq[Atomic[int]](32)
+    for i in 0..<32: okCounts[i].store(0)
+    var okCtx = PoolCheckCtx(counts: cast[pointer](addr okCounts[0]), n: 32)
+    parallelFor(32, poolCountProc, addr okCtx)
+    for i in 0..<32:
+      doAssert okCounts[i].load() == 1
+
 # --- Dim DAG recursion & lazy check regression -------------------------------
 block:
   var checkMsgEvals = 0

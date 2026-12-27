@@ -606,6 +606,42 @@ block:
   let outT = runModel(r.model, [])[0]
   doAssert toSeq[int64](outT) == @[15'i64]
 
+
+# Runtime Loop input facts are local to the run and must not overwrite the
+# shared subgraph's declared facts (so concurrent/repeated runs never fight
+# over bodyM.setInputFact).
+block:
+  let bodyM = newModel()
+  let itE = bodyM.addInput("iter", fact(dtI64))
+  let cInE = bodyM.addInput("cond_in", fact(dtBool))
+  let accE = bodyM.addInput("acc", Fact(dtype: dtF32, dims: @[dimUnknown()]))
+  let doubled = bodyM.addNode(newOp(okAdd), [accE, accE], 1, "acc_double")
+  bodyM.addOutput(cInE, "cond_out")
+  bodyM.addOutput(doubled, "acc_out")
+  bodyM.inferModelFacts()
+
+  let m = newModel()
+  let tripE = m.addInput("trip", fact(dtI64))
+  let cond0 = m.addConst(scalarBool(true), "cond0")
+  let acc0 = m.addInput("acc0", Fact(dtype: dtF32, dims: @[dimUnknown()]))
+  let loopE = m.addNode(newOp(okLoop), [tripE, cond0, acc0], 1, "loop")
+  m.nodes[loopE.node].subModels = @[bodyM]
+  m.addOutput(loopE, "sum")
+  m.inferModelFacts()
+  let r = intoRunnable(m)
+  let bodyAccNode = bodyM.inputs[2].node
+
+  for (trip, n) in [(3'i64, 4), (5'i64, 12), (2'i64, 4), (6'i64, 7)]:
+    var vals = newSeq[float32](n)
+    for k in 0 ..< n: vals[k] = float32(k + 1)
+    let accT = fromSlice([n], vals)
+    let outs = runModel(r.model, [scalar(trip), accT])
+    let scale = float32(1 shl int(trip))
+    closeSeq(toSeq[float32](outs[0]), vals.mapIt(it * scale))
+    doAssert bodyM.nodes[bodyAccNode].facts.len == 1
+    doAssert not bodyM.nodes[bodyAccNode].facts[0].dims[0].isConst,
+      "Loop body input fact was mutated during runModel"
+
 echo "kokoro ops tests passed"
 
 # --- Parallel broadcast binary & scalar Pow ---------------------------------

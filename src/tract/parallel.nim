@@ -1,69 +1,99 @@
-## Minimal persistent worker pool for data-parallel CPU kernels.
+## Persistent worker pool for data-parallel CPU kernels.
 ##
-## `parallelFor` distributes `nChunks` independent work items across a pool of
-## OS threads that is created lazily on first use and lives until process exit.
-## Work item callbacks and their arguments are plain pointers: workers never
-## allocate GC memory nor touch ref objects, so callers hand over raw element
-## pointers into tensors that stay alive for the duration of the call.
+## `parallelFor` distributes `nChunks` independent work items dynamically across
+## the calling thread and a pool of OS threads that is created lazily on first
+## use and lives until process exit. `parallelRange` is a convenience wrapper
+## that splits `n` items into contiguous blocks sized for dynamic load balancing.
 ##
-## The hot dispatch/join path is lock-free. A single 64-bit atomic `gate` packs
-## the job generation (top 48 bits), a closed flag and a main-sleeping flag
-## (bits 11 and 10), and the number of workers currently inside the job
-## (low 10 bits). Workers claim chunks with an atomic ticket counter and signal job
-## completion by dropping their count from `gate` (no per-chunk atomics needed
-## beyond claiming). Both sides spin briefly before falling back to condition
-## variables, so back-to-back layer dispatches complete in ~1 us without
-## syscalls, while long jobs and idle pools still block cleanly. Multiple host
-## threads may call `parallelFor` concurrently; external dispatches are
-## serialized on `gDispatchLock` so the shared pool runs one job at a time.
-## `parallelFor` callbacks themselves must not call `parallelFor` recursively.
+## Work item callbacks and their arguments are plain pointers: workers should
+## not touch GC-managed shared state and callers hand over raw element pointers
+## into tensors that stay alive for the duration of the call. Callbacks must not
+## call `parallelFor` recursively. If a callback raises an exception, chunk
+## execution is stopped and `parallelFor` raises `ValueError` on the calling
+## thread after every worker has left the job.
+##
+## Multiple host threads may run `parallelFor` concurrently without serializing
+## on a global dispatch lock: each call publishes an independent job descriptor
+## into a compact active-job table. Workers acquire a reference-counted handle
+## to a job under a short spinlock only while picking a job (never per chunk),
+## claim chunks through the job's atomic ticket counter, and release their
+## reference after leaving. A caller returns and recycles its job descriptor
+## only once the job is unpublished and no worker holds a reference to it.
+## Workers spin briefly on a shared generation counter before sleeping on a
+## condition variable so back-to-back layer dispatches avoid syscalls while idle
+## pools block cleanly.
 import std/[locks, typedthreads, cpuinfo, os, strutils, exitprocs, atomics]
 
 type
   ChunkProc* = proc (arg: pointer, chunk, nChunks: int) {.nimcall, gcsafe.}
+  RangeProc* = proc (arg: pointer, lo, hi: int) {.nimcall, gcsafe.}
 
 when compileOption("threads"):
   const
-    SpinLimit = 300_000      # worker idle spins before sleeping on startCond
-    MainSpinLimit = 400_000  # main spins on job completion before waiting on doneCond
-    CountMask: uint64 = 0x3FF'u64
-    MainWaitingBit: uint64 = 1'u64 shl 10
-    ClosedBit: uint64 = 1'u64 shl 11
-    GenShift = 16
+    SpinLimit = 300_000
+    MainSpinLimit = 400_000
+    MaxConcurrentJobs = 64
+    MaxPoolThreads = 64
 
   type
     WorkerArg = object
       id: int
 
-    PoolState = object
-      mutex: Lock              # slow sleep/wake path only
-      startCond: Cond          # idle workers wait here
-      doneCond: Cond           # main waits here if a job runs long
-      jobFn: ChunkProc         # valid while a job generation is open
-      jobArg: pointer
-      jobChunks: int
+    JobDesc = object
+      fn: ChunkProc
+      arg: pointer
+      nChunks: int
+      maxWorkers: int
+      cacheNext: ptr JobDesc   # owner-only thread-local free list link
       nextChunk: Atomic[int]
-      gate: Atomic[uint64]     # gen << 48 | flags | worker count
-      nSleepers: Atomic[int]   # workers in (or entering) startCond wait
+      refs: Atomic[int]        # 1 owner reference plus 1 per active worker
+      failed: Atomic[int]
+
+    PoolState = object
+      mutex: Lock              # sleep/wake slow path only
+      startCond: Cond          # idle workers wait here
+      doneCond: Cond           # job owners wait here when their job runs long
+      nextGen: Atomic[uint64]  # bumped on every published job
+      nSleepers: Atomic[int]
       shutdown: Atomic[int]
+
+    RangeJob = object
+      fn: RangeProc
+      arg: pointer
+      n, step: int
 
   var
     gPool {.global.}: PoolState
-    gWorkers: seq[Thread[WorkerArg]]   # main-thread only, never touched by workers
-    gInit {.global.}: bool
+    gWorkers: seq[Thread[WorkerArg]]  # main/init path only under gInitLock
+    gPoolReady {.global.}: Atomic[bool]
+    gLocksInited {.global.}: bool
     gSpinLimit {.global.}: int = SpinLimit
-    gRequested {.global.}: int = 0   # 0 means auto-detect
+    gRequested {.global.}: int = 0    # 0 means auto-detect
     gCachedThreads {.global.}: int = 0
-    gDispatchLock {.global.}: Lock
+    gPoolThreads {.global.}: int = 1  # physical pool size incl. main caller slot
+    gInitLock {.global.}: Lock        # init/shutdown/setThreadCount only
+    gActiveLock {.global.}: Atomic[int]  # spinlock protecting gActiveJobs
+    gActiveJobs {.global.}: array[MaxConcurrentJobs, ptr JobDesc]
+    gActiveCount {.global.}: int
+    tlJobCache {.threadvar.}: ptr JobDesc   # owner-only list of unused JobDescs
+    tlJobCacheDepth {.threadvar.}: int
 
-  initLock(gDispatchLock)
+  proc lockActive() {.inline.} =
+    while true:
+      var expected = 0
+      if gActiveLock.compareExchange(expected, 1, moAcquire, moRelaxed):
+        return
+      cpuRelax()
+
+  proc unlockActive() {.inline.} =
+    gActiveLock.store(0, moRelease)
 
   proc readEnvThreads(): int =
     let env = getEnv("TRACT_THREADS")
     if env.len == 0: return 0
     try:
       let v = parseInt(env.strip())
-      if v > 0: return min(v, 64)
+      if v > 0: return min(v, MaxPoolThreads)
     except ValueError:
       discard
     0
@@ -160,160 +190,248 @@ static int tractLinuxCgroupCpuQuota(void) {
         if quota > 0: result = if result > 0: min(result, quota) else: quota
       if result == 0:
         result = countProcessors()
-    result = max(1, result)
+    result = min(max(1, result), MaxPoolThreads)
     gCachedThreads = result
 
   proc setThreadCount*(n: int) =
-    ## Request the number of threads used by `parallelFor` (1 disables
-    ## parallelism). Has no effect once the worker pool has been started.
-    acquire(gDispatchLock)
-    defer: release(gDispatchLock)
-    gRequested = max(1, n)
-    gCachedThreads = gRequested
+    ## Request the number of threads used by `parallelFor` / `parallelRange`
+    ## (main thread included; 1 disables parallelism). Before pool startup this
+    ## also selects how many worker threads are created. After pool startup the
+    ## physical worker threads are fixed, but subsequent jobs still cap their
+    ## per-job concurrency to the requested thread count. Values are clamped to
+    ## `1 .. 64`.
+    acquire(gInitLock)
+    let clamped = min(max(1, n), MaxPoolThreads)
+    gRequested = clamped
+    gCachedThreads = clamped
+    release(gInitLock)
 
   proc threadCount*(): int =
-    ## Effective number of threads (main thread included).
+    ## Effective thread count requested for a parallel region (main included).
     resolvedThreads()
 
+  proc tryAcquireJob(workerId: int): ptr JobDesc {.nimcall, gcsafe.} =
+    result = nil
+    lockActive()
+    let n = gActiveCount
+    if n > 0:
+      let start = workerId mod n
+      for k in 0 ..< n:
+        let j = gActiveJobs[(start + k) mod n]
+        if j.nextChunk.load(moRelaxed) < j.nChunks and
+           j.refs.load(moRelaxed) - 1 < j.maxWorkers:
+          discard j.refs.fetchAdd(1, moRelaxed)
+          unlockActive()
+          return j
+    unlockActive()
+
   proc workerMain(arg: WorkerArg) {.thread.} =
-    var seenGen: uint64 = 0
+    let workerId = arg.id
     while true:
       if gPool.shutdown.load(moRelaxed) != 0: return
-      # Fast spin path: wait for the generation in `gate` to advance.
-      var spins = 0
-      while (gPool.gate.load(moAcquire) shr GenShift) == seenGen:
-        if gPool.shutdown.load(moRelaxed) != 0: return
-        if spins < gSpinLimit:
-          cpuRelax()
-          inc spins
-        else:
-          # Slow path: block on startCond. `sleeping` is incremented and the
-          # predicate re-checked with seq_cst ops under the mutex so a job
-          # published concurrently with falling asleep is never missed.
+      let idleGen = gPool.nextGen.load(moAcquire)
+      let job = tryAcquireJob(workerId)
+      if job != nil:
+        let fn = job.fn
+        let jarg = job.arg
+        let total = job.nChunks
+        while job.failed.load(moRelaxed) == 0:
+          let idx = job.nextChunk.fetchAdd(1, moRelaxed)
+          if idx >= total: break
+          try:
+            fn(jarg, idx, total)
+          except Exception:
+            discard job.failed.fetchOr(1, moRelaxed)
+            break
+        let prev = job.refs.fetchSub(1, moAcquireRelease)
+        if prev == 2:
+          # Last worker left while owner still holds its reference: wake any
+          # owner sleeping on doneCond (spurious wakeups re-check predicates).
           acquire(gPool.mutex)
-          discard gPool.nSleepers.fetchAdd(1, moSequentiallyConsistent)
-          while (gPool.gate.load(moSequentiallyConsistent) shr GenShift) == seenGen and
-                gPool.shutdown.load(moRelaxed) == 0:
-            wait(gPool.startCond, gPool.mutex)
-          discard gPool.nSleepers.fetchSub(1, moSequentiallyConsistent)
+          broadcast(gPool.doneCond)
           release(gPool.mutex)
-          spins = 0
-          if gPool.shutdown.load(moRelaxed) != 0: return
-          if (gPool.gate.load(moAcquire) shr GenShift) != seenGen: break
-          spins = 0
-
-      # Try to join the open job generation. A job closed by main (closed bit
-      # set) or an already-processed generation is skipped without touching
-      # any job fields.
-      var g = gPool.gate.load(moAcquire)
-      var joined = false
-      while true:
-        let gen = g shr GenShift
-        if gen == seenGen or (g and ClosedBit) != 0: break
-        if gPool.gate.compareExchange(g, g + 1'u64, moAcquire, moRelaxed):
-          joined = true
-          seenGen = gen
-          break
-        # compareExchange wrote the current gate into `g`; loop re-checks it.
-
-      if not joined:
-        # Job was already closed (or generation already handled). Record the
-        # skipped generation so the outer loop waits on a NEW generation and
-        # re-checks `shutdown` (and can sleep on startCond) instead of spinning.
-        seenGen = g shr GenShift
         continue
 
-      let fn = gPool.jobFn
-      let jarg = gPool.jobArg
-      let total = gPool.jobChunks
-      while true:
-        let idx = gPool.nextChunk.fetchAdd(1, moRelaxed)
-        if idx >= total: break
-        fn(jarg, idx, total)
-      let prev = gPool.gate.fetchSub(1'u64, moRelease)
-      if (prev and CountMask) == 1'u64 and (prev and MainWaitingBit) != 0'u64:
-        # We dropped the count to zero and main is (or is about to be) asleep
-        # on doneCond; signal it under the mutex to avoid a lost wakeup.
-        acquire(gPool.mutex)
-        signal(gPool.doneCond)
-        release(gPool.mutex)
+      # No job acquired. Spin briefly on generation changes without touching
+      # gActiveLock, then block on startCond with a seq-cst store/load handshake.
+      var spins = 0
+      var sawNewGen = false
+      while spins < gSpinLimit:
+        if gPool.shutdown.load(moRelaxed) != 0: return
+        if gPool.nextGen.load(moAcquire) != idleGen:
+          sawNewGen = true
+          break
+        cpuRelax()
+        inc spins
+      if sawNewGen: continue
+
+      acquire(gPool.mutex)
+      discard gPool.nSleepers.fetchAdd(1, moSequentiallyConsistent)
+      while gPool.nextGen.load(moSequentiallyConsistent) == idleGen and
+            gPool.shutdown.load(moRelaxed) == 0:
+        wait(gPool.startCond, gPool.mutex)
+      discard gPool.nSleepers.fetchSub(1, moSequentiallyConsistent)
+      release(gPool.mutex)
 
   proc shutdownPool() =
-    if not gInit: return
-    acquire(gPool.mutex)
+    acquire(gInitLock)
+    if not gPoolReady.load(moRelaxed):
+      release(gInitLock)
+      return
     gPool.shutdown.store(1, moRelease)
+    acquire(gPool.mutex)
     broadcast(gPool.startCond)
     release(gPool.mutex)
     for i in 0..<gWorkers.len:
       joinThread(gWorkers[i])
     gWorkers.setLen(0)
-    gInit = false
+    gPoolReady.store(false, moRelease)
+    release(gInitLock)
 
-  proc ensurePool() =
-    if gInit: return
-    initLock(gPool.mutex)
-    initCond(gPool.startCond)
-    initCond(gPool.doneCond)
-    gPool.gate.store(0, moRelaxed)
-    gPool.nSleepers.store(0, moRelaxed)
-    gPool.nextChunk.store(0, moRelaxed)
-    gPool.shutdown.store(0, moRelaxed)
-    let nt = resolvedThreads()
-    if nt >= 32: gSpinLimit = 30_000
-    gWorkers = newSeq[Thread[WorkerArg]](nt - 1)
-    for i in 0..<nt - 1:
-      createThread(gWorkers[i], workerMain, WorkerArg(id: i))
-    gInit = true
-    addExitProc(shutdownPool)
+  proc ensurePool() {.gcsafe.} =
+    if gPoolReady.load(moAcquire): return
+    acquire(gInitLock)
+    defer: release(gInitLock)
+    if gPoolReady.load(moRelaxed): return
+    {.cast(gcsafe).}:
+      if not gLocksInited:
+        initLock(gPool.mutex)
+        initCond(gPool.startCond)
+        initCond(gPool.doneCond)
+        gLocksInited = true
+      gPool.nextGen.store(0, moRelaxed)
+      gPool.nSleepers.store(0, moRelaxed)
+      gPool.shutdown.store(0, moRelaxed)
+      let nt = resolvedThreads()
+      if nt >= 32: gSpinLimit = 30_000
+      gWorkers = newSeq[Thread[WorkerArg]](nt - 1)
+      for i in 0..<nt - 1:
+        createThread(gWorkers[i], workerMain, WorkerArg(id: i))
+      gPoolThreads = nt
+      gPoolReady.store(true, moRelease)
+      addExitProc(shutdownPool)
+
+  proc unpublishJob(job: ptr JobDesc) =
+    lockActive()
+    for i in 0 ..< gActiveCount:
+      if gActiveJobs[i] == job:
+        dec gActiveCount
+        gActiveJobs[i] = gActiveJobs[gActiveCount]
+        gActiveJobs[gActiveCount] = nil
+        break
+    unlockActive()
+
+  proc waitWorkersDone(job: ptr JobDesc) =
+    var spins = 0
+    while job.refs.load(moAcquire) != 1 and spins < MainSpinLimit:
+      cpuRelax()
+      inc spins
+    if job.refs.load(moAcquire) != 1:
+      acquire(gPool.mutex)
+      while job.refs.load(moAcquire) != 1:
+        wait(gPool.doneCond, gPool.mutex)
+      release(gPool.mutex)
 
   proc parallelFor*(nChunks: int, fn: ChunkProc, arg: pointer) {.gcsafe.} =
-    ## Run `fn(arg, chunk, nChunks)` for every `chunk` in `0 ..< nChunks`,
-    ## distributing chunks dynamically between the calling thread and the
-    ## worker pool. Safe for concurrent calls from multiple host threads
-    ## (dispatches are serialized). Falls back to a plain loop when only one
-    ## thread is configured or there is a single chunk.
+    ## Run `fn(arg, chunk, nChunks)` once for every `chunk` in `0 ..< nChunks`,
+    ## dynamically claimed by the calling thread and the shared worker pool.
+    ## Concurrent host threads may call this simultaneously; jobs then share
+    ## the pool's worker threads rather than waiting on a global dispatch lock.
+    if nChunks <= 0: return
+    let nt = resolvedThreads()
+    if nChunks == 1 or nt <= 1:
+      for c in 0..<nChunks:
+        fn(arg, c, nChunks)
+      return
+    ensurePool()
+    let physWorkers = gPoolThreads - 1
+    let maxWorkers = min(physWorkers, nt - 1)
+    if maxWorkers <= 0:
+      for c in 0..<nChunks:
+        fn(arg, c, nChunks)
+      return
+
     {.cast(gcsafe).}:
-      acquire(gDispatchLock)
-      defer: release(gDispatchLock)
-      if nChunks <= 0: return
-      if nChunks == 1 or resolvedThreads() <= 1:
-        for c in 0..<nChunks:
-          fn(arg, c, nChunks)
-        return
-      ensurePool()
-      # Publish job fields before opening a fresh generation in `gate`.
-      gPool.jobFn = fn
-      gPool.jobArg = arg
-      gPool.jobChunks = nChunks
-      gPool.nextChunk.store(0, moRelaxed)
-      let prevGen = gPool.gate.load(moRelaxed) shr GenShift
-      gPool.gate.store((prevGen + 1) shl GenShift, moSequentiallyConsistent)
-      if gPool.nSleepers.load(moSequentiallyConsistent) > 0:
-        acquire(gPool.mutex)
-        broadcast(gPool.startCond)
-        release(gPool.mutex)
+      var job: ptr JobDesc
+      if tlJobCache != nil:
+        job = tlJobCache
+        tlJobCache = job.cacheNext
+        dec tlJobCacheDepth
+      else:
+        job = create(JobDesc)
+      job.fn = fn
+      job.arg = arg
+      job.nChunks = nChunks
+      job.maxWorkers = maxWorkers
+      job.cacheNext = nil
+      job.nextChunk.store(0, moRelaxed)
+      job.refs.store(1, moRelaxed)
+      job.failed.store(0, moRelaxed)
 
-      # Main thread participates in claiming and executing chunks.
-      while true:
-        let idx = gPool.nextChunk.fetchAdd(1, moRelaxed)
-        if idx >= nChunks: break
-        fn(arg, idx, nChunks)
+      var published = false
+      lockActive()
+      if gActiveCount < MaxConcurrentJobs:
+        gActiveJobs[gActiveCount] = job
+        inc gActiveCount
+        published = true
+      unlockActive()
 
-      # Close the generation to late-joining workers, then wait for the workers
-      # that joined it to leave. Hot path spins without touching the mutex.
-      discard gPool.gate.fetchOr(ClosedBit, moAcquireRelease)
-      var spins = 0
-      while (gPool.gate.load(moAcquire) and CountMask) != 0'u64:
-        if spins < MainSpinLimit:
-          cpuRelax()
-          inc spins
-        else:
+      if published:
+        discard gPool.nextGen.fetchAdd(1, moSequentiallyConsistent)
+        if gPool.nSleepers.load(moSequentiallyConsistent) > 0:
           acquire(gPool.mutex)
-          discard gPool.gate.fetchOr(MainWaitingBit, moRelaxed)
-          while (gPool.gate.load(moAcquire) and CountMask) != 0'u64:
-            wait(gPool.doneCond, gPool.mutex)
+          broadcast(gPool.startCond)
           release(gPool.mutex)
-          break
+
+      try:
+        while job.failed.load(moRelaxed) == 0:
+          let idx = job.nextChunk.fetchAdd(1, moRelaxed)
+          if idx >= nChunks: break
+          try:
+            fn(arg, idx, nChunks)
+          except Exception:
+            discard job.failed.fetchOr(1, moRelaxed)
+            break
+      finally:
+        if published:
+          unpublishJob(job)
+          waitWorkersDone(job)
+            # Worker references are all gone (or job was never published), so
+        # no worker can touch `job` once we recycle or free it here.
+        let failed = job.failed.load(moRelaxed)
+        if tlJobCacheDepth < 8:
+          job.cacheNext = tlJobCache
+          tlJobCache = job
+          inc tlJobCacheDepth
+        else:
+          dealloc(job)
+        if failed != 0:
+          raise newException(ValueError, "parallelFor chunk callback raised an exception")
+
+  proc rangeChunkProc(arg: pointer, chunk, nChunks: int) {.nimcall, gcsafe.} =
+    let rj = cast[ptr RangeJob](arg)
+    let lo = chunk * rj.step
+    let hi = min(rj.n, lo + rj.step)
+    if lo < hi:
+      rj.fn(rj.arg, lo, hi)
+
+  proc parallelRange*(n: int, minGrain: int, fn: RangeProc, arg: pointer) {.gcsafe.} =
+    ## Run `fn(arg, lo, hi)` over contiguous sub-ranges covering `0 ..< n`
+    ## exactly once, distributing blocks dynamically between the calling
+    ## thread and the pool. Blocks are at least `minGrain` items (and at most
+    ## `max(minGrain, ceil(n / (16 * threadCount())))` items when larger blocks
+    ## allow ~16 tasks per thread) to keep ticket overhead small while still
+    ## balancing uneven per-block costs. `n <= 0` does nothing.
+    if n <= 0: return
+    let nt = max(1, resolvedThreads())
+    let targetBlocks = nt * 16
+    let step = max(max(1, minGrain), (n + targetBlocks - 1) div targetBlocks)
+    let nChunks = (n + step - 1) div step
+    if nChunks <= 1 or nt <= 1:
+      fn(arg, 0, n)
+      return
+    var rj = RangeJob(fn: fn, arg: arg, n: n, step: step)
+    parallelFor(nChunks, rangeChunkProc, addr rj)
 
 else:
   proc setThreadCount*(n: int) = discard
@@ -322,3 +440,6 @@ else:
     if nChunks <= 0: return
     for c in 0..<nChunks:
       fn(arg, c, nChunks)
+  proc parallelRange*(n: int, minGrain: int, fn: RangeProc, arg: pointer) =
+    if n <= 0: return
+    fn(arg, 0, n)

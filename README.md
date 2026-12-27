@@ -173,8 +173,13 @@ Apple Silicon. On Linux the default also respects container cgroup CPU quotas
 (cgroup v2 `cpu.max` and v1 `cfs_quota_us`/`cfs_period_us`) and `sched_getaffinity`
 CPU masks; elsewhere it uses the detected processor count. Pools of 32+ threads
 use a shorter idle spin before sleeping to limit hyperthread-sibling contention.
-Multiple host threads may run separate `Model`/`Runnable` sessions concurrently;
-submissions to the shared worker pool are serialized per parallel region.
+Multiple host threads may run separate `Model` instances concurrently;
+each parallel region publishes an independent job to the shared pool and
+participating workers claim chunks dynamically from open jobs, so concurrent
+sessions overlap instead of serializing on a global dispatch lock. Callbacks
+must not call `parallelFor` recursively. Under the default ORC memory manager
+(refcounts are not atomic), each `Model`/`Runnable`'s `Tensor` references must
+stay on one thread unless built with `--mm:atomicArc`.
 
 ### Performance
 

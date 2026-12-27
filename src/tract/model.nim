@@ -102,6 +102,8 @@ proc setInputFact*(m: Model, k: int, f: Fact): void =
 
 proc inferModelFacts*(m: Model): void
 proc runModel*(m: Model, inputs: openArray[Tensor]): seq[Tensor]
+proc runModelImpl(m: Model, inputs: openArray[Tensor],
+                  overrideInputFacts: openArray[Fact]): seq[Tensor]
 
 proc inferIfFacts(n: Node, infos: openArray[InputInfo]): seq[Fact] =
   let thenM = n.subModels[0]
@@ -202,19 +204,23 @@ proc runLoopNode(n: Node, nodeIns: openArray[Tensor]): seq[Tensor] =
   var condT = nodeIns[1]
   var carried = nodeIns[2 ..< 2 + nCarried]
   let outerT = nodeIns[2 + nCarried ..< nodeIns.len]
+  check(2 + nCarried + outerT.len == bodyM.inputs.len,
+        "Loop: body input count mismatch at runtime")
+  var bodyFacts = newSeq[Fact](bodyM.inputs.len)
   for it in 0 ..< trip:
     let iterT = scalar[int64](it.int64)
     let bodyIns = @[iterT, condT] & carried & outerT
     for k in 0 ..< bodyM.inputs.len:
-      bodyM.setInputFact(k, factOfTensor(bodyIns[k]))
-    let bodyOuts = runModel(bodyM, bodyIns)
+      bodyFacts[k] = factOfTensor(bodyIns[k])
+    let bodyOuts = runModelImpl(bodyM, bodyIns, bodyFacts)
     check(bodyOuts.len == 1 + nCarried, "Loop: unexpected body output count")
     condT = bodyOuts[0]
     carried = bodyOuts[1 ..< 1 + nCarried]
     if not boolValue(condT): break
   result = carried
 
-proc runModel*(m: Model, inputs: openArray[Tensor]): seq[Tensor] =
+proc runModelImpl(m: Model, inputs: openArray[Tensor],
+                  overrideInputFacts: openArray[Fact]): seq[Tensor] =
   ## Evaluate a model on concrete input tensors.
   check(inputs.len == m.inputs.len, "model expects " & $m.inputs.len &
         " input(s), got " & $inputs.len)
@@ -247,8 +253,8 @@ proc runModel*(m: Model, inputs: openArray[Tensor]): seq[Tensor] =
     check(inputs[k] != nil, "model input " & $k & " is nil")
     let src = m.nodes[e.node]
     check(src.op.kind == okSource, "model input edge must reference a source node")
-    if src.facts.len > 0:
-      let f = src.facts[0]
+    if overrideInputFacts.len > 0 or src.facts.len > 0:
+      let f = if overrideInputFacts.len > 0: overrideInputFacts[k] else: src.facts[0]
       check(inputs[k].dtype == f.dtype, "input '" & src.name & "' dtype mismatch: expected " &
             $f.dtype & ", got " & $inputs[k].dtype)
       if f.isFullyConcrete:
@@ -313,6 +319,10 @@ proc runModel*(m: Model, inputs: openArray[Tensor]): seq[Tensor] =
           "invalid model output edge")
     result[k] = vals[slotBase[e.node] + e.slot]
     check(result[k] != nil, "model output " & $k & " was not produced")
+
+proc runModel*(m: Model, inputs: openArray[Tensor]): seq[Tensor] =
+  ## Evaluate a model on concrete input tensors.
+  runModelImpl(m, inputs, [])
 
 proc `$`*(e: Edge): string =
   if e.node < 0: "<absent>"
