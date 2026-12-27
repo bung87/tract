@@ -630,4 +630,71 @@ outputs = [("slice", np.float32), ("sq", np.float32), ("unsq", np.float32),
 finish("legacy_opset9", [("x", l9x), ("xp", l9xp), ("xs", l9xs)], nodes,
        outputs, opset=9)
 
+# GatherElements (fixed values so this block is independent of global RNG order)
+ge_d = f32([[1, 2, 3, 4], [5, 6, 7, 8], [9, 10, 11, 12]])
+ge_idx = np.array([[0, -1, 2, -4], [1, 3, -2, 0]], dtype=np.int64)
+ge_di = np.array([10, 20, 30, 40], dtype=np.int32)
+ge_d3 = np.arange(24, dtype=np.float32).reshape(2, 3, 4)
+ge_3d_idx = np.array(
+    [2, 0, 1, 0, 2, -1, 1, 1, 0,
+     0, 1, 2, 2, 0, 1, 1, -1, 0], dtype=np.int32).reshape(2, 3, 3)
+ge_inits = [
+    T("ge_i_idx", i64([3, 0, -1])),
+    T("ge_default_idx", np.array([[2, 0], [-1, -3]], dtype=np.int32)),
+    T("ge_neg_idx", np.array([[-1, 0, 2], [1, -2, 0]], dtype=np.int64)),
+    T("ge_3d_idx", ge_3d_idx),
+]
+ge_nodes = [
+    helper.make_node("GatherElements", ["data", "indices"], ["ge_axis1"], axis=1),
+    helper.make_node("GatherElements", ["data_i", "ge_i_idx"], ["ge_int"], axis=0),
+    helper.make_node("GatherElements", ["data3", "ge_3d_idx"], ["ge_3d"], axis=2),
+    helper.make_node("GatherElements", ["data", "ge_default_idx"], ["ge_default"]),
+    helper.make_node("GatherElements", ["data", "ge_neg_idx"], ["ge_neg_axis"], axis=-1),
+]
+ge_outputs = [("ge_axis1", np.float32), ("ge_int", np.int32), ("ge_3d", np.float32),
+              ("ge_default", np.float32), ("ge_neg_axis", np.float32)]
+finish("gather_elements",
+       [("data", ge_d), ("indices", ge_idx), ("data_i", ge_di), ("data3", ge_d3)],
+       ge_nodes, ge_outputs, ge_inits, opset=15)
+
+# STFT (opset 17; fixed values independent of global RNG order)
+st_sig = f32(np.sin(np.linspace(0, 5, 24)) + np.linspace(-0.5, 0.5, 24)).reshape(1, 24, 1)
+st_sig2 = f32(np.arange(40) * 0.1 - 2.0).reshape(2, 20)
+st_sig64 = np.linspace(-1.0, 2.0, 20, dtype=np.float64).reshape(1, 20, 1)
+st_win8 = f32(0.5 - 0.5 * np.cos(2 * np.pi * np.arange(8) / 8.0))
+st_win6 = f32([0.7, 1.0, 0.8, 0.5, 0.9, 0.6])
+st_win64 = (0.5 - 0.5 * np.cos(2 * np.pi * np.arange(8) / 8.0)).astype(np.float64)
+st_inits = [
+    T("st_win8", st_win8),
+    T("st_win6", st_win6),
+    T("st_win64", st_win64),
+    T("st_step", np.array(4, dtype=np.int64)),
+    T("st_step_i32", np.array(4, dtype=np.int32)),
+    T("st_len_i32", np.array(8, dtype=np.int32)),
+    T("st_len_i64", np.array(8, dtype=np.int64)),
+]
+st_nodes = [
+    helper.make_node("STFT", ["signal", "st_step", "st_win8"], ["st_win_default"]),
+    helper.make_node("STFT", ["signal", "st_step_i32", "", "st_len_i32"], ["st_rect_full"], onesided=0),
+    helper.make_node("STFT", ["signal", "st_step_i32", "st_win6"], ["st_nonpow2"], onesided=1),
+    helper.make_node("STFT", ["signal2", "st_step", "", "st_len_i64"], ["st_rank2"], onesided=1),
+    helper.make_node("STFT", ["signal64", "st_step", "st_win64"], ["st_f64"], onesided=1),
+]
+st_outputs = [("st_win_default", np.float32), ("st_rect_full", np.float32),
+              ("st_nonpow2", np.float32), ("st_rank2", np.float32),
+              ("st_f64", np.float64)]
+finish("stft",
+       [("signal", st_sig), ("signal2", st_sig2), ("signal64", st_sig64)],
+       st_nodes, st_outputs, st_inits, opset=17)
+
+# IsNaN (opset 17)
+in_x = f32([[0.0, np.nan, 2.0, -1.0, np.nan], [5.0, np.nan, -3.0, 0.0, np.nan]])
+in_z = numpy_helper.from_array(np.array(0.0, dtype=np.float32), name="zero")
+in_nodes = [
+    helper.make_node("IsNaN", ["x"], ["mask"]),
+    helper.make_node("Where", ["mask", "zero", "x"], ["clean"]),
+]
+in_outputs = [("mask", np.bool_), ("clean", np.float32)]
+finish("isnan", [("x", in_x)], in_nodes, in_outputs, [in_z], opset=17)
+
 print("all fixtures generated in", FIX)

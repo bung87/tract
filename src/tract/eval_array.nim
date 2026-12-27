@@ -886,6 +886,44 @@ proc evalScatterND*(op: Op, inputs: openArray[Tensor]): Tensor =
               unsafeAddr updates.data[q * copyBytes], copyBytes)
 
 
+proc evalGatherElements*(op: Op, inputs: openArray[Tensor]): Tensor =
+  check(inputs.len >= 2 and not inputs[0].isNil and not inputs[1].isNil,
+        "GatherElements: requires data and indices")
+  let data = inputs[0]
+  let idx = inputs[1]
+  let rank = data.shape.len
+  check(rank >= 1 and idx.shape.len == rank,
+        "GatherElements: data and indices must have the same non-zero rank")
+  check(idx.dtype in {dtI32, dtI64},
+        "GatherElements: indices must be int32 or int64")
+  let axis = normalizeAxis(if op.hasAxis: op.axis else: 0, rank)
+  for d in 0 ..< rank:
+    if d != axis:
+      check(idx.shape[d] <= data.shape[d],
+            "GatherElements: non-axis index dimension " & $d &
+            " exceeds data dimension")
+
+  result = newTensorRaw(data.dtype, idx.shape)
+  let n = idx.numel
+  if n == 0: return
+  let indices = intsOf(idx)
+  let elemSize = dtypeSize(data.dtype)
+  let dStrides = strides(data)
+  var coords = newSeq[int](rank)
+  for i in 0 ..< n:
+    decodeCoords(i, idx.shape, coords)
+    var target = int(indices[i])
+    if target < 0: target += data.shape[axis]
+    check(target >= 0 and target < data.shape[axis],
+          "GatherElements: index " & $target & " out of bounds on axis " & $axis)
+    var flat = 0
+    for d in 0 ..< rank:
+      let c = if d == axis: target else: coords[d]
+      flat += c * dStrides[d]
+    copyMem(addr result.data[i * elemSize],
+            unsafeAddr data.data[flat * elemSize], elemSize)
+
+
 proc evalScatterElements*(op: Op, inputs: openArray[Tensor]): Tensor =
   let data = inputs[0]
   let idx = inputs[1]

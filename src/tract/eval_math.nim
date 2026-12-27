@@ -371,6 +371,28 @@ proc unaryIntKernel[T](kind: OpKind, a, outT: Tensor) =
       else: tractError("unary integer kernel: unsupported op")
     dp[i] = z
 
+proc evalIsNaN*(op: Op, inputs: openArray[Tensor]): Tensor =
+  check(inputs.len >= 1 and not inputs[0].isNil, "IsNaN: missing input")
+  let x = inputs[0]
+  check(x.dtype in {dtF16, dtBF16, dtF32, dtF64},
+        "IsNaN: input must be a floating point tensor")
+  result = newTensorRaw(dtBool, x.shape)
+  let n = x.numel
+  if n == 0: return
+  if x.dtype in {dtF16, dtBF16}:
+    let f = x.convertTo(dtF32)
+    let fp = cast[ptr UncheckedArray[float32]](addr f.data[0])
+    for i in 0 ..< n:
+      result.data[i] = (if fp[i].isNaN: 1'u8 else: 0'u8)
+  elif x.dtype == dtF32:
+    let fp = cast[ptr UncheckedArray[float32]](addr x.data[0])
+    for i in 0 ..< n:
+      result.data[i] = (if fp[i].isNaN: 1'u8 else: 0'u8)
+  else:
+    let dp = cast[ptr UncheckedArray[float64]](addr x.data[0])
+    for i in 0 ..< n:
+      result.data[i] = (if dp[i].isNaN: 1'u8 else: 0'u8)
+
 proc evalUnary*(op: Op, inputs: openArray[Tensor]): Tensor =
   let a = inputs[0]
   let dt = if op.kind == okNot: dtBool else: a.dtype

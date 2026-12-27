@@ -53,6 +53,18 @@ proc constIntsIfPresent(op: Op, inputs: openArray[InputInfo], i: int, what: stri
     return @[]
   constInts(op, inputs, i, what)
 
+proc knownInts(op: Op, inputs: openArray[InputInfo], i: int, what: string): tuple[known: bool, vals: seq[int64]] =
+  if not has(inputs, i): return (false, @[])
+  if not inputs[i].value.isNil:
+    return (true, constInts(op, inputs, i, what))
+  if inputs[i].fact.hasDimVals:
+    var vals = newSeq[int64](inputs[i].fact.dimVals.len)
+    for j, d in inputs[i].fact.dimVals:
+      if not d.isConst: return (false, @[])
+      vals[j] = d.value
+    return (true, vals)
+  result = (false, @[])
+
 proc scalarInt(op: Op, inputs: openArray[InputInfo], i: int, what: string): int64 =
   let v = constInts(op, inputs, i, what)
   check(v.len == 1, opName(op) & ": " & what & " must hold exactly one value")
@@ -480,10 +492,12 @@ proc inferSplit(op: Op, inputs: openArray[InputInfo], nOutputs: int): seq[Fact] 
 proc inferSlice(op: Op, inputs: openArray[InputInfo]): seq[Fact] =
   let x = reqFact(op, inputs, 0)
   let rank = x.dims.len
-  if inputs[1].value.isNil or inputs[2].value.isNil:
-    let rawAxes = if has(inputs, 3) and inputs[3].present and
-                     not inputs[3].value.isNil: constInts(op, inputs, 3, "axes")
-                  else: @[]
+  let startsInfo = knownInts(op, inputs, 1, "starts")
+  let endsInfo = knownInts(op, inputs, 2, "ends")
+  let axesInfo = knownInts(op, inputs, 3, "axes")
+  let stepsInfo = knownInts(op, inputs, 4, "steps")
+  if not startsInfo.known or not endsInfo.known:
+    let rawAxes = if axesInfo.known: axesInfo.vals else: @[]
     var axes: seq[int]
     if rawAxes.len > 0:
       var ax: seq[int]
@@ -497,11 +511,11 @@ proc inferSlice(op: Op, inputs: openArray[InputInfo]): seq[Fact] =
     for ax in axes:
       outDims[ax] = dimSym("slice_dim_" & $ax & "_" & op.name)
     return @[Fact(dtype: x.dtype, dims: outDims)]
-  let starts = constInts(op, inputs, 1, "starts")
-  let ends = constInts(op, inputs, 2, "ends")
+  let starts = startsInfo.vals
+  let ends = endsInfo.vals
   check(starts.len == ends.len, "Slice: starts and ends length mismatch")
-  let rawAxes = if has(inputs, 3) and inputs[3].present and (inputs[3].value.isNil or inputs[3].value.numel > 0):
-                  constIntsIfPresent(op, inputs, 3, "axes")
+  let rawAxes = if has(inputs, 3) and inputs[3].present and axesInfo.known:
+                  axesInfo.vals
                 else: @[]
   var axes: seq[int]
   if rawAxes.len > 0:
@@ -511,7 +525,9 @@ proc inferSlice(op: Op, inputs: openArray[InputInfo]): seq[Fact] =
   else:
     for i in 0..<starts.len: axes.add i
   check(axes.len == starts.len, "Slice: axes length mismatch")
-  let rawSteps = if has(inputs, 4) and inputs[4].present: constIntsIfPresent(op, inputs, 4, "steps") else: @[]
+  let rawSteps = if has(inputs, 4) and inputs[4].present and stepsInfo.known:
+                   stepsInfo.vals
+                 else: @[]
   var steps: seq[int64]
   if rawSteps.len > 0:
     check(rawSteps.len == starts.len, "Slice: steps length mismatch")
@@ -552,6 +568,80 @@ proc inferGather(op: Op, inputs: openArray[InputInfo]): seq[Fact] =
   for d in idx.dims: outDims.add d
   for i in axis + 1 ..< rank: outDims.add data.dims[i]
   @[Fact(dtype: data.dtype, dims: outDims)]
+
+proc inferGatherElements(op: Op, inputs: openArray[InputInfo]): seq[Fact] =
+  let data = reqFact(op, inputs, 0)
+  let idx = reqFact(op, inputs, 1)
+  let rank = data.dims.len
+  check(rank >= 1 and idx.dims.len == rank,
+        "GatherElements: data and indices must have the same non-zero rank")
+  check(idx.dtype in {dtI32, dtI64},
+        "GatherElements: indices must be int32 or int64")
+  let axis = normalizeAxis(if op.hasAxis: op.axis else: 0, rank)
+  for d in 0 ..< rank:
+    if d != axis and idx.dims[d].isConst and data.dims[d].isConst:
+      check(idx.dims[d].value <= data.dims[d].value,
+            "GatherElements: non-axis index dimension " & $d &
+            " exceeds data dimension")
+  @[Fact(dtype: data.dtype, dims: idx.dims)]
+
+proc stftIntScalarDim(op: Op, inputs: openArray[InputInfo], i: int, what: string): Dim =
+  let f = reqFact(op, inputs, i)
+  check(f.dtype in {dtI32, dtI64}, "STFT: " & what & " must be int32 or int64")
+  let scalarShape = f.dims.len == 0 or
+    (f.dims.len == 1 and (not f.dims[0].isConst or f.dims[0].value == 1))
+  check(scalarShape, "STFT: " & what & " must be a scalar")
+  if not inputs[i].value.isNil:
+    let v = scalarInt(op, inputs, i, what)
+    check(v > 0, "STFT: " & what & " must be positive")
+    return dimConst(v)
+  result = dimSym("stft_" & what & "_" & op.name & "_" & $i)
+
+proc inferSTFT(op: Op, inputs: openArray[InputInfo]): seq[Fact] =
+  let signal = reqFact(op, inputs, 0)
+  let rank = signal.dims.len
+  check(signal.dtype in {dtF16, dtBF16, dtF32, dtF64},
+        "STFT: signal must be a floating point tensor")
+  check(rank in {1, 2, 3}, "STFT: signal must have rank 1, 2 or 3")
+  if rank == 3 and signal.dims[2].isConst:
+    check(int(signal.dims[2].value) in {1, 2},
+          "STFT: rank-3 signal last dimension must be 1 or 2")
+
+  let signalDim = if rank == 1: signal.dims[0] else: signal.dims[1]
+  let stepDim = stftIntScalarDim(op, inputs, 1, "frame_step")
+  let hasWindow = has(inputs, 2)
+  let hasFrameLength = has(inputs, 3)
+  if hasFrameLength:
+    check(inputs[3].fact.dtype == inputs[1].fact.dtype,
+          "STFT: frame_step and frame_length must have the same dtype")
+  var nDim = signalDim
+  if hasFrameLength:
+    nDim = stftIntScalarDim(op, inputs, 3, "frame_length")
+  elif hasWindow:
+    nDim = inputs[2].fact.dims[0]
+
+  if hasWindow:
+    let wf = inputs[2].fact
+    check(wf.dtype == signal.dtype, "STFT: window dtype must match signal dtype")
+    check(wf.dims.len == 1, "STFT: window must be rank 1")
+    let wDim = wf.dims[0]
+    if wDim.isConst: check(wDim.value > 0, "STFT: window length must be positive")
+    if hasFrameLength and wDim.isConst and nDim.isConst:
+      check(wDim.value == nDim.value,
+            "STFT: window length must equal frame_length")
+
+  if nDim.isConst and signalDim.isConst:
+    check(nDim.value <= signalDim.value,
+          "STFT: frame_length must not exceed signal length")
+
+  let framesDim = (signalDim - nDim) div stepDim + 1
+  let binsDim = if op.onesided: nDim div 2 + 1 else: nDim
+  var outDims: seq[Dim]
+  if rank > 1: outDims.add signal.dims[0]
+  outDims.add framesDim
+  outDims.add binsDim
+  outDims.add dimConst(2)
+  @[Fact(dtype: signal.dtype, dims: outDims)]
 
 proc inferPad(op: Op, inputs: openArray[InputInfo]): seq[Fact] =
   let x = reqFact(op, inputs, 0)
@@ -984,6 +1074,11 @@ proc inferOp*(op: Op, inputs: openArray[InputInfo], nOutputs: int): seq[Fact] =
     result = inferUnary(op, inputs)
   of okClip, okIdentity:
     result = @[reqFact(op, inputs, 0)]
+  of okIsNaN:
+    let x = reqFact(op, inputs, 0)
+    check(x.dtype in {dtF16, dtBF16, dtF32, dtF64},
+          "IsNaN: input must be a floating point tensor")
+    result = @[Fact(dtype: dtBool, dims: x.dims)]
   of okSoftmax, okLogSoftmax:
     result = inferSoftmax(op, inputs)
   of okMatMul:
@@ -1022,6 +1117,8 @@ proc inferOp*(op: Op, inputs: openArray[InputInfo], nOutputs: int): seq[Fact] =
     result = inferSlice(op, inputs)
   of okGather:
     result = inferGather(op, inputs)
+  of okGatherElements:
+    result = inferGatherElements(op, inputs)
   of okPad:
     result = inferPad(op, inputs)
   of okTile:
@@ -1055,6 +1152,8 @@ proc inferOp*(op: Op, inputs: openArray[InputInfo], nOutputs: int): seq[Fact] =
     result = inferDequantizeLinear(op, inputs)
   of okInstanceNorm, okScatterND, okScatterElements:
     result = @[reqFact(op, inputs, 0)]
+  of okSTFT:
+    result = inferSTFT(op, inputs)
   of okLSTM:
     result = inferLSTM(op, inputs, nOutputs)
   of okRandomNormalLike, okRandomUniformLike:

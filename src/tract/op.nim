@@ -18,7 +18,7 @@ type
     okSoftsign, okGelu, okMish, okSilu, okErf, okClip
     # comparisons and logic
     okEqual, okGreater, okGreaterOrEqual, okLess, okLessOrEqual
-    okAnd, okOr, okXor, okNot, okWhere
+    okAnd, okOr, okXor, okNot, okIsNaN, okWhere
     # normalized exponentials
     okSoftmax, okLogSoftmax
     # linear algebra
@@ -29,7 +29,7 @@ type
     okBatchNorm, okLayerNorm, okInstanceNorm
     # shape and array manipulation
     okReshape, okFlatten, okSqueeze, okUnsqueeze, okTranspose, okConcat, okSplit
-    okSlice, okGather, okPad, okTile, okExpand, okShape, okConstantOfShape, okRange
+    okSlice, okGather, okGatherElements, okPad, okTile, okExpand, okShape, okConstantOfShape, okRange
     okCast, okIdentity, okDropout, okResize
     # reductions and indexing
     okReduceSum, okReduceMean, okReduceMax, okReduceMin, okReduceProd
@@ -39,6 +39,8 @@ type
     okScatterND, okScatterElements
     # quantization
     okQuantizeLinear, okDequantizeLinear
+    # signal processing
+    okSTFT
     # recurrent and random ops
     okLSTM, okRandomNormalLike, okRandomUniformLike
     # control flow (evaluated by Model's runner with nested subgraph models)
@@ -71,6 +73,7 @@ type
     largest*, sorted*: bool
     legacySoftmax*: bool
     fmod*: bool
+    onesided*: bool
     selectLastIndex*: bool
     exclusive*, reverse*: bool
     allowzero*: bool
@@ -90,6 +93,7 @@ type
 proc newOp*(kind: OpKind, name = ""): Op =
   result = Op(kind: kind, name: name, group: 1, largest: true, sorted: true)
   if kind in {okMatMul, okGemm}: result.alpha = 1.0'f32
+  if kind == okSTFT: result.onesided = true
 
 proc constOp*(t: Tensor, name = ""): Op =
   result = newOp(okConst, name)
@@ -158,6 +162,7 @@ proc opName*(op: Op): string =
   of okOr: "Or"
   of okXor: "Xor"
   of okNot: "Not"
+  of okIsNaN: "IsNaN"
   of okWhere: "Where"
   of okSoftmax: "Softmax"
   of okLogSoftmax: "LogSoftmax"
@@ -180,6 +185,7 @@ proc opName*(op: Op): string =
   of okSplit: "Split"
   of okSlice: "Slice"
   of okGather: "Gather"
+  of okGatherElements: "GatherElements"
   of okPad: "Pad"
   of okTile: "Tile"
   of okExpand: "Expand"
@@ -209,6 +215,7 @@ proc opName*(op: Op): string =
   of okInstanceNorm: "InstanceNormalization"
   of okScatterND: "ScatterND"
   of okScatterElements: "ScatterElements"
+  of okSTFT: "STFT"
   of okLSTM: "LSTM"
   of okRandomNormalLike: "RandomNormalLike"
   of okRandomUniformLike: "RandomUniformLike"

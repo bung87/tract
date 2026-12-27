@@ -1,6 +1,6 @@
 ## Runtime operator dispatch: evaluates one `Op` on concrete input tensors.
 import errors, dtype, tensor, op
-import eval_math, eval_conv, eval_array, eval_reduce, eval_rnn
+import eval_math, eval_conv, eval_array, eval_reduce, eval_rnn, eval_dsp
 
 proc evalOp*(op: Op, inputs: openArray[Tensor], nOutputs: int): seq[Tensor] =
   ## Evaluate `op` given its already evaluated inputs. Missing optional inputs
@@ -25,6 +25,8 @@ proc evalOp*(op: Op, inputs: openArray[Tensor], nOutputs: int): seq[Tensor] =
     result = @[evalUnary(op, inputs)]
   of okClip:
     result = @[evalClip(op, inputs)]
+  of okIsNaN:
+    result = @[evalIsNaN(op, inputs)]
   of okSoftmax, okLogSoftmax:
     result = @[evalSoftmax(op, inputs)]
   of okMatMul:
@@ -51,6 +53,8 @@ proc evalOp*(op: Op, inputs: openArray[Tensor], nOutputs: int): seq[Tensor] =
     result = @[evalScatterND(op, inputs)]
   of okScatterElements:
     result = @[evalScatterElements(op, inputs)]
+  of okSTFT:
+    result = @[evalSTFT(op, inputs)]
   of okLSTM:
     result = evalLSTM(op, inputs, nOutputs)
   of okRandomNormalLike:
@@ -77,6 +81,8 @@ proc evalOp*(op: Op, inputs: openArray[Tensor], nOutputs: int): seq[Tensor] =
     result = @[evalSlice(op, inputs)]
   of okGather:
     result = @[evalGather(op, inputs)]
+  of okGatherElements:
+    result = @[evalGatherElements(op, inputs)]
   of okPad:
     result = @[evalPad(op, inputs)]
   of okTile:

@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- Fix worker-pool hangs/corruption when multiple host threads run tract models
+  concurrently: serialize external `parallelFor` dispatches and `setThreadCount`
+  on a dedicated lock, and make `parallelFor` callable from `gcsafe` thread procs.
+- Add `IsNaN` ONNX operator support for `f16`/`bf16`/`f32`/`f64` inputs returning
+  `bool` masks (used by exported BERT attention masks after `Softmax`).
+- Fix `Slice` static shape inference when `starts`/`ends`/`axes`/`steps` are not
+  direct `Const` nodes but carry exact integer `dimVals` (for example through
+  `Unsqueeze(Const)`), preventing wrong sliced dimensions and downstream
+  `If`/`Squeeze` inference failures in dynamic-shape models such as VITS.
+- Add `STFT` ONNX operator support (opset 17, real and complex signals, custom
+  or default rectangular window, inferred/default frame length, one-sided and
+  full output, power-of-two FFT with non-power-of-two DFT fallback).
+- Add `GatherElements` ONNX operator support (axis/default axis, negative
+  indices, int32/int64 indices, output dtype/shape inference, and runtime checks)
+  with ORT-backed fixture tests.
 - Fix ONNX external tensor data resolution on Windows backslash paths, bare
   relative filenames in the current directory, and root-level model paths by
   using `std/os.parentDir` for `loadOnnxModel` and named `parseOnnxBuffer` input.

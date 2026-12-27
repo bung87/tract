@@ -211,7 +211,26 @@ expectError("missing model file"):
   discard loadOnnx("tests/data/does-not-exist.onnx")
 
 when compileOption("threads"):
-  import std/[atomics, os as stdos]
+  import std/[atomics, os as stdos, typedthreads]
+
+  type PoolConcurrentCtx = object
+    weight, nChunks, bad: int
+    counts: array[64, int]
+
+  proc poolConcurrentCb(arg: pointer, chunk, nChunks: int) {.nimcall, gcsafe.} =
+    let c = cast[ptr PoolConcurrentCtx](arg)
+    if chunk >= 0 and chunk < 64: c.counts[chunk] += c.weight
+
+  proc poolConcurrentWorker(ctx: ptr PoolConcurrentCtx) {.thread, gcsafe, nimcall.} =
+    let c = ctx
+    for it in 0 ..< 300:
+      for i in 0 ..< 64: c.counts[i] = 0
+      parallelFor(c.nChunks, poolConcurrentCb, cast[pointer](c))
+      for i in 0 ..< 64:
+        let want = if i < c.nChunks: c.weight else: 0
+        if c.counts[i] != want:
+          c.bad += 1
+          break
 
   type PoolCheckCtx = object
     counts: pointer
@@ -240,6 +259,19 @@ when compileOption("threads"):
       doAssert counts[i].load(moRelaxed) == 1, "pool chunk executed wrong number of times"
     stdos.sleep(2)
   setThreadCount(prevThreads)
+
+  # Concurrent host threads sharing the global worker pool must serialize jobs.
+  block:
+    var ctxs: array[4, PoolConcurrentCtx]
+    for i in 0 ..< 4:
+      ctxs[i].weight = (i + 1) * 7
+      ctxs[i].nChunks = 16 + i * 12
+    var threads: array[4, Thread[ptr PoolConcurrentCtx]]
+    for i in 0 ..< 4:
+      createThread(threads[i], poolConcurrentWorker, addr ctxs[i])
+    for i in 0 ..< 4:
+      joinThread(threads[i])
+    for c in ctxs: doAssert c.bad == 0, "concurrent parallelFor jobs interfered"
 
 # --- Dim DAG recursion & lazy check regression -------------------------------
 block:

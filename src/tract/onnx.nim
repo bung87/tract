@@ -297,6 +297,7 @@ proc buildOp(imp: var Importer, node: OnnxNode, opType: string,
   of "Or": return newSimple(okOr)
   of "Xor": return newSimple(okXor)
   of "Not": return newSimple(okNot)
+  of "IsNaN": return newSimple(okIsNaN)
   of "Where": return newSimple(okWhere)
 
   # --- softmax -------------------------------------------------------------
@@ -425,6 +426,11 @@ proc buildOp(imp: var Importer, node: OnnxNode, opType: string,
     result.axis = axis
     result.hasAxis = true
     result.gatherAxis = axis
+    return
+  of "GatherElements":
+    result = newSimple(okGatherElements)
+    result.axis = int(intAttr(node, "axis", 0))
+    result.hasAxis = true
     return
   of "Pad":
     result = newSimple(okPad)
@@ -555,6 +561,10 @@ proc buildOp(imp: var Importer, node: OnnxNode, opType: string,
     result.axis = int(intAttr(node, "axis", 0))
     result.hasAxis = true
     result.mode = strAttr(node, "reduction", "none")
+    return
+  of "STFT":
+    result = newSimple(okSTFT)
+    result.onesided = intAttr(node, "onesided", 1) != 0
     return
   of "LSTM":
     result = newSimple(okLSTM)

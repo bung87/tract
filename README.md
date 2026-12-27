@@ -126,7 +126,7 @@ Element-wise: `Add`, `Sub`, `Mul`, `Div`, `Pow`, `Max`, `Min`, `Mod`, `PRelu`,
 `Clip`.
 
 Comparisons/logic: `Equal`, `Greater`, `GreaterOrEqual`, `Less`,
-`LessOrEqual`, `And`, `Or`, `Xor`, `Not`, `Where`.
+`LessOrEqual`, `And`, `Or`, `Xor`, `Not`, `IsNaN`, `Where`.
 
 Neural net: `Softmax` (legacy and opset 13+ semantics), `LogSoftmax`,
 `MatMul`, `Gemm`, `Conv` (1D convolutions lowered to height-1 2D kernels;
@@ -139,7 +139,7 @@ default Sigmoid/Tanh gates).
 
 Shape/array: `Reshape` (0/-1/allowzero), `Flatten`, `Squeeze`, `Unsqueeze`,
 `Transpose`, `Concat`, `Split`, `Slice` (negative indices, steps), `Gather`,
-`Pad` (constant/reflect/edge), `Tile`, `Expand`, `Shape` (start/end),
+`GatherElements`, `Pad` (constant/reflect/edge), `Tile`, `Expand`, `Shape` (start/end),
 `ConstantOfShape`, `Range`, `Cast`, `Identity`, `Dropout` (inference mode),
 `Resize`/`Upsample` (nearest/linear, common coordinate transformation and
 nearest modes), `Constant`.
@@ -149,6 +149,9 @@ Reductions/indexing: `ReduceSum`, `ReduceMean`, `ReduceMax`, `ReduceMin`,
 `ReduceSumSquare`, `ArgMax`, `ArgMin`, `CumSum`, `TopK`,
 `ScatterND` (reduction `none`), `ScatterElements` (reduction `none`),
 `QuantizeLinear`, `DequantizeLinear`.
+
+Signal processing: `STFT` (`onesided` / full spectrum, custom or default
+rectangular window, inferred or explicit frame length, real and complex input).
 
 Control flow & random: `If` (`then_branch`/`else_branch` subgraphs, outer
 tensor scope captured explicitly; output facts follow `then_branch`),
@@ -170,6 +173,8 @@ Apple Silicon. On Linux the default also respects container cgroup CPU quotas
 (cgroup v2 `cpu.max` and v1 `cfs_quota_us`/`cfs_period_us`) and `sched_getaffinity`
 CPU masks; elsewhere it uses the detected processor count. Pools of 32+ threads
 use a shorter idle spin before sleeping to limit hyperthread-sibling contention.
+Multiple host threads may run separate `Model`/`Runnable` sessions concurrently;
+submissions to the shared worker pool are serialized per parallel region.
 
 ### Performance
 
@@ -393,7 +398,7 @@ This runs:
 
 1. `tests/tcore.nim` — facts/dims/tensors/npy, symbolic model building,
    runtime checks, error handling, optimizer and API behavior.
-2. `tests/tfixtures.nim` — runs 25 generated ONNX fixture models (189 outputs
+2. `tests/tfixtures.nim` — runs 28 generated ONNX fixture models (201 outputs
    covering all supported op families, including legacy opsets) and compares
    them against golden `.npy` outputs produced by `onnxruntime`.
 3. `tests/tmobilenet.nim` — MobileNetV2 on `grace_hopper`: checks that

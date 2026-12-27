@@ -13,8 +13,10 @@
 ## completion by dropping their count from `gate` (no per-chunk atomics needed
 ## beyond claiming). Both sides spin briefly before falling back to condition
 ## variables, so back-to-back layer dispatches complete in ~1 us without
-## syscalls, while long jobs and idle pools still block cleanly. Only one
-## thread at a time may call `parallelFor` (same as before).
+## syscalls, while long jobs and idle pools still block cleanly. Multiple host
+## threads may call `parallelFor` concurrently; external dispatches are
+## serialized on `gDispatchLock` so the shared pool runs one job at a time.
+## `parallelFor` callbacks themselves must not call `parallelFor` recursively.
 import std/[locks, typedthreads, cpuinfo, os, strutils, exitprocs, atomics]
 
 type
@@ -52,6 +54,9 @@ when compileOption("threads"):
     gSpinLimit {.global.}: int = SpinLimit
     gRequested {.global.}: int = 0   # 0 means auto-detect
     gCachedThreads {.global.}: int = 0
+    gDispatchLock {.global.}: Lock
+
+  initLock(gDispatchLock)
 
   proc readEnvThreads(): int =
     let env = getEnv("TRACT_THREADS")
@@ -161,6 +166,8 @@ static int tractLinuxCgroupCpuQuota(void) {
   proc setThreadCount*(n: int) =
     ## Request the number of threads used by `parallelFor` (1 disables
     ## parallelism). Has no effect once the worker pool has been started.
+    acquire(gDispatchLock)
+    defer: release(gDispatchLock)
     gRequested = max(1, n)
     gCachedThreads = gRequested
 
@@ -259,50 +266,54 @@ static int tractLinuxCgroupCpuQuota(void) {
     gInit = true
     addExitProc(shutdownPool)
 
-  proc parallelFor*(nChunks: int, fn: ChunkProc, arg: pointer) =
+  proc parallelFor*(nChunks: int, fn: ChunkProc, arg: pointer) {.gcsafe.} =
     ## Run `fn(arg, chunk, nChunks)` for every `chunk` in `0 ..< nChunks`,
     ## distributing chunks dynamically between the calling thread and the
-    ## worker pool. Falls back to a plain loop when threads are disabled,
-    ## only one thread is configured, or there is a single chunk.
-    if nChunks <= 0: return
-    if nChunks == 1 or resolvedThreads() <= 1:
-      for c in 0..<nChunks:
-        fn(arg, c, nChunks)
-      return
-    ensurePool()
-    # Publish job fields before opening a fresh generation in `gate`.
-    gPool.jobFn = fn
-    gPool.jobArg = arg
-    gPool.jobChunks = nChunks
-    gPool.nextChunk.store(0, moRelaxed)
-    let prevGen = gPool.gate.load(moRelaxed) shr GenShift
-    gPool.gate.store((prevGen + 1) shl GenShift, moSequentiallyConsistent)
-    if gPool.nSleepers.load(moSequentiallyConsistent) > 0:
-      acquire(gPool.mutex)
-      broadcast(gPool.startCond)
-      release(gPool.mutex)
-
-    # Main thread participates in claiming and executing chunks.
-    while true:
-      let idx = gPool.nextChunk.fetchAdd(1, moRelaxed)
-      if idx >= nChunks: break
-      fn(arg, idx, nChunks)
-
-    # Close the generation to late-joining workers, then wait for the workers
-    # that joined it to leave. Hot path spins without touching the mutex.
-    discard gPool.gate.fetchOr(ClosedBit, moAcquireRelease)
-    var spins = 0
-    while (gPool.gate.load(moAcquire) and CountMask) != 0'u64:
-      if spins < MainSpinLimit:
-        cpuRelax()
-        inc spins
-      else:
+    ## worker pool. Safe for concurrent calls from multiple host threads
+    ## (dispatches are serialized). Falls back to a plain loop when only one
+    ## thread is configured or there is a single chunk.
+    {.cast(gcsafe).}:
+      acquire(gDispatchLock)
+      defer: release(gDispatchLock)
+      if nChunks <= 0: return
+      if nChunks == 1 or resolvedThreads() <= 1:
+        for c in 0..<nChunks:
+          fn(arg, c, nChunks)
+        return
+      ensurePool()
+      # Publish job fields before opening a fresh generation in `gate`.
+      gPool.jobFn = fn
+      gPool.jobArg = arg
+      gPool.jobChunks = nChunks
+      gPool.nextChunk.store(0, moRelaxed)
+      let prevGen = gPool.gate.load(moRelaxed) shr GenShift
+      gPool.gate.store((prevGen + 1) shl GenShift, moSequentiallyConsistent)
+      if gPool.nSleepers.load(moSequentiallyConsistent) > 0:
         acquire(gPool.mutex)
-        discard gPool.gate.fetchOr(MainWaitingBit, moRelaxed)
-        while (gPool.gate.load(moAcquire) and CountMask) != 0'u64:
-          wait(gPool.doneCond, gPool.mutex)
+        broadcast(gPool.startCond)
         release(gPool.mutex)
-        break
+
+      # Main thread participates in claiming and executing chunks.
+      while true:
+        let idx = gPool.nextChunk.fetchAdd(1, moRelaxed)
+        if idx >= nChunks: break
+        fn(arg, idx, nChunks)
+
+      # Close the generation to late-joining workers, then wait for the workers
+      # that joined it to leave. Hot path spins without touching the mutex.
+      discard gPool.gate.fetchOr(ClosedBit, moAcquireRelease)
+      var spins = 0
+      while (gPool.gate.load(moAcquire) and CountMask) != 0'u64:
+        if spins < MainSpinLimit:
+          cpuRelax()
+          inc spins
+        else:
+          acquire(gPool.mutex)
+          discard gPool.gate.fetchOr(MainWaitingBit, moRelaxed)
+          while (gPool.gate.load(moAcquire) and CountMask) != 0'u64:
+            wait(gPool.doneCond, gPool.mutex)
+          release(gPool.mutex)
+          break
 
 else:
   proc setThreadCount*(n: int) = discard

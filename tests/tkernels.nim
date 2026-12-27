@@ -357,3 +357,43 @@ block:
       doAssert abs(got[row * 16 + i] - want) < 1e-5, "broadcast SkipLayerNorm kernel mismatch"
 
 echo "kernel tests passed"
+
+# --- IsNaN and BERT NaN-mask cleanup pattern ----------------------------------
+block:
+  let vals = @[0.0'f32, NaN.float32, Inf, -Inf, -1.0'f32]
+  let x = fromSlice([5], vals)
+  let op = newOp(okIsNaN)
+  let maskOut = evalOp(op, [x], 1)[0]
+  doAssert maskOut.dtype == dtBool and maskOut.shape == @[5]
+  doAssert toSeq[bool](maskOut) == @[false, true, false, false, false]
+  for dt in [dtF64, dtF16, dtBF16]:
+    let cvt = x.convertTo(dt)
+    let r = evalOp(op, [cvt], 1)[0]
+    doAssert r.dtype == dtBool
+    doAssert toSeq[bool](r) == @[false, true, false, false, false]
+
+  let cm = newModel()
+  let ce = cm.addConst(x, "x")
+  let ye = cm.addNode(op, [ce], 1, "isnan")
+  cm.addOutput(ye, "y")
+  cm.inferModelFacts()
+  doAssert cm.outputFact(0).dtype == dtBool
+  doAssert toSeq[bool](runModel(intoRunnable(cm).model, newSeq[Tensor]())[0]) ==
+    @[false, true, false, false, false]
+
+  # BERT pattern: an all -Inf attention row yields NaN after Softmax; IsNaN + Where zeroes it.
+  let scores = fromSlice([2, 3], @[0.0'f32, 1.0, 2.0, -Inf, -Inf, -Inf])
+  let sm = evalOp(makeSoftmaxOp(), [scores], 1)[0]
+  let mask = evalOp(op, [sm], 1)[0]
+  doAssert toSeq[bool](mask) == @[false, false, false, true, true, true]
+  let clean = evalOp(newOp(okWhere), [mask, zeros(dtF32, [2, 3]), sm], 1)[0].toFloats()
+  for i in 0 ..< 3: doAssert clean[i] > 0.0
+  for i in 3 ..< 6: doAssert clean[i] == 0.0
+
+  block:
+    var raised = false
+    try:
+      discard evalOp(op, [fromSlice([2], @[1'i32, 2])], 1)
+    except TractError:
+      raised = true
+    doAssert raised
