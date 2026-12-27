@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.5.5 - 2026-12-27
+
+- Performance: cache external tensor data files per `parseOnnxModel` call so
+  multiple tensors sharing one `.bin` external file read it from disk once.
 - Fix worker-pool hangs/corruption when multiple host threads run tract models
   concurrently: serialize external `parallelFor` dispatches and `setThreadCount`
   on a dedicated lock, and make `parallelFor` callable from `gcsafe` thread procs.
