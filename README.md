@@ -325,40 +325,42 @@ nim c -d:release --path:src -o:/tmp/tract-cli tools/tract_cli.nim
 
 Cross-engine end-to-end comparison on MobileNetV2 (`mobilenetv2-7.onnx`,
 f32, full graph optimizations enabled, Apple M1, macOS 27.3.1, re-measured
-2026-12-24 after the BLAS/GEMV/pure-Nim kernel work in five rotated interleaved
-sessions; values below are medians of the five session mins / medians):
+2026-12-28 in five rotated interleaved sessions; values below are medians of
+the five session mins / medians):
 
 | Engine / configuration | min (ms) | median (ms) | Speedup vs ORT 1-thread median |
 |---|---:|---:|---:|
-| **tract (Nim, AMX), 4 performance threads (default)** | **3.35** | **3.52** | **4.33×** |
-| **tract (Nim, AMX), 1 thread (`--threads 1`)** | **4.94** | **5.01** | **3.05×** |
-| tract (Nim, `-d:tractNoAmx`, BLAS conv + Gemm/MatMul), 4 threads | 3.84 | 3.99 | 3.82× |
-| tract (Nim, `-d:tractNoAmx`, BLAS conv + Gemm/MatMul), 1 thread | 4.92 | 5.01 | 3.04× |
-| tract (Nim, pure-Nim `-d:tractNoAmx -d:tractNoBlas`), 4 threads | 3.85 | 4.01 | 3.81× |
-| tract (Nim, pure-Nim `-d:tractNoAmx -d:tractNoBlas`), 1 thread | 11.86 | 11.97 | 1.27× |
-| ONNX Runtime 1.32 (`CPUExecutionProvider`), 4 threads | 5.18 | 5.35 | 2.85× |
-| ONNX Runtime 1.32, default threads (`intra_op = 0`) | 5.19 | 5.40 | 2.83× |
-| ONNX Runtime 1.32, 1 thread | 15.16 | 15.25 | 1.00× |
+| **tract (Nim, AMX), 4 performance threads (default)** | **3.01** | **3.15** | **4.83×** |
+| **tract (Nim, AMX), 1 thread (`--threads 1`)** | **5.72** | **5.79** | **2.63×** |
+| tract (Nim, `-d:tractNoAmx`, BLAS conv + Gemm/MatMul), 4 threads | 3.76 | 3.92 | 3.87× |
+| tract (Nim, `-d:tractNoAmx`, BLAS conv + Gemm/MatMul), 1 thread | 4.90 | 4.97 | 3.06× |
+| tract (Nim, pure-Nim `-d:tractNoAmx -d:tractNoBlas`), 4 threads | 3.77 | 3.92 | 3.88× |
+| tract (Nim, pure-Nim `-d:tractNoAmx -d:tractNoBlas`), 1 thread | 11.73 | 11.88 | 1.28× |
+| ONNX Runtime 1.32 (`CPUExecutionProvider`), 4 threads | 5.17 | 5.33 | 2.85× |
+| ONNX Runtime 1.32, default threads (`intra_op = 0`) | 5.17 | 5.32 | 2.86× |
+| ONNX Runtime 1.32, 1 thread | 14.97 | 15.20 | 1.00× |
 | Rust tract 0.23.12 `-O` (single thread, see notes) | — | 15.91 (mean/run) | 0.96× |
 
 Measurement notes:
 
 - tract: local developer driver `tools/tract_cli.nim` with `bench <model> <grace_hopper.raw> --raw --runs 50 --warmup 10`
   (Nim 2.2.12 `-d:release` build; AMX is enabled by default on macOS). The
-  default worker count uses performance cores only. Routing main-thread
-  non-AMX convolutions to single-threaded Accelerate `cblas_sgemm` makes
-  `-d:tractNoAmx` with `--threads 1` about **2.4× faster** than before this
-  pass (5.01 ms vs ~12.0 ms median), matching AMX 1-thread latency. Pure-Nim
-  (`-d:tractNoAmx -d:tractNoBlas`) still uses the custom 4x16 conv kernel.
-- ONNX Runtime: `GraphOptimizationLevel.ORT_ENABLE_ALL`, 10 warmup + 50 timed
-  runs, `intra_op_num_threads = inter_op_num_threads = N` (0 = library default,
-  which spreads across efficiency cores and is slightly slower than 4 threads).
+  default worker count uses performance cores only. Main-thread non-AMX
+  convolutions route to single-threaded Accelerate `cblas_sgemm`, putting
+  `-d:tractNoAmx --threads 1` at 4.97 ms median vs 11.88 ms for pure-Nim
+  (`-d:tractNoAmx -d:tractNoBlas`, custom 4x16 conv kernel) and ahead of AMX
+  1-thread latency (5.79 ms).
+- ONNX Runtime: 1.32.0, `GraphOptimizationLevel.ORT_ENABLE_ALL`, 10 warmup + 50
+  timed runs, `intra_op_num_threads = inter_op_num_threads = N` (0 = library
+  default, which spreads across efficiency cores; 4 threads and default threads
+  measure nearly identically here).
 - Rust tract: `tract -O <model> bench -R --max-time 2000` (126 runs). The
   crates.io binary used here was built without multithread support, so only a
   single-thread result is listed; it reports per-iteration mean time over
   random inputs (dense f32 convolution cost is input-value independent).
-  Rust tract was not installed for the 2026-12-24 re-check; its row and speedup
-  are retained from the 2026-12-23 session.
+  Rust tract was not installed for the 2026-12-28 re-check; its row is retained
+  from the 2026-12-23 session and its speedup recomputed against the new ORT
+  1-thread median.
 
 ### Operator and fusion microbenchmarks
 
@@ -387,32 +389,33 @@ iterations and continues until the measured total reaches `--min-ms`, keeping
 tiny-kernel medians stable. Results also record the `NimVersion` and iteration
 count per case in the JSON output.
 
-Re-checked 2026-12-24 on Apple M1 with Nim 2.2.12 `-d:release` (4 worker threads,
-medians of three interleaved rounds of adaptive medians). All three builds pass
-the golden-output `--check-ref` comparisons:
+Re-checked 2026-12-28 on Apple M1 with Nim 2.2.12 `-d:release` (4 worker threads,
+medians of three interleaved rounds of adaptive medians, each round rotated in
+AMX / BLAS / pure-Nim order). All three builds pass the golden-output
+`--check-ref` comparisons:
 
 | Case | AMX (default) | `-d:tractNoAmx` (BLAS) | pure-Nim (`-d:tractNoAmx -d:tractNoBlas`) |
 |---|---:|---:|---:|
-| Softmax [1,12,197,64] | 0.373 | 0.374 | 0.368 |
-| Softmax [1,12,197,197] | 0.720 | 0.735 | 0.721 |
-| Softmax [12,197] small | 0.011 | 0.011 | 0.011 |
-| Softmax [1,8,197,197] axis=2 | 0.424 | 0.425 | 0.424 |
-| Transpose [1,12,197,64]->[1,197,12,64] | 0.020 | 0.020 | 0.020 |
-| Transpose [1,197,12,64]->[1,12,197,64] | 0.023 | 0.023 | 0.023 |
-| Transpose 2D [768,3072]->[3072,768] | 1.115 | 1.023 | 0.970 |
-| Transpose 5D [4,6,8,10,12] generic | 0.059 | 0.059 | 0.059 |
-| Gelu [1,197,3072] | 1.803 | 1.788 | 1.799 |
-| Erf [1,197,3072] | 1.781 | 1.780 | 1.773 |
-| LayerNorm [1,197,3072] | 0.172 | 0.163 | 0.164 |
-| LayerNorm [1,197,768] | 0.042 | 0.041 | 0.041 |
-| Graph MatMul+Bias [1,197,768]x[768,3072] | 1.791 | 1.796 | 6.213 |
-| Graph MatMul+Bias [1,197,3072]x[3072,768] | 1.591 | 1.517 | 6.169 |
-| Graph MatMul+Bias [1,197,768]x[768,768] | 0.317 | 0.316 | 1.305 |
-| Graph MatMul+Bias 2D [197,768]x[768,3072] | 2.079 | 1.922 | 6.229 |
-| Graph exact GELU subgraph [1,197,3072] | 2.076 | 2.007 | 2.025 |
-| Graph MatMul+Bias+GELU [1,197,768]x[768,3072] | 2.955 | 3.007 | 7.063 |
-| Graph LayerNorm alone [1,197,768] | 0.043 | 0.042 | 0.042 |
-| Graph Residual Add+LayerNorm [1,197,768] | 0.054 | 0.054 | 0.054 |
+| Softmax [1,12,197,64] | 0.345 | 0.346 | 0.348 |
+| Softmax [1,12,197,197] | 0.709 | 0.709 | 0.710 |
+| Softmax [12,197] small | 0.010 | 0.010 | 0.010 |
+| Softmax [1,8,197,197] axis=2 | 0.197 | 0.197 | 0.197 |
+| Transpose [1,12,197,64]->[1,197,12,64] | 0.015 | 0.015 | 0.015 |
+| Transpose [1,197,12,64]->[1,12,197,64] | 0.018 | 0.018 | 0.018 |
+| Transpose 2D [768,3072]->[3072,768] | 0.880 | 0.866 | 0.873 |
+| Transpose 5D [4,6,8,10,12] generic | 0.058 | 0.058 | 0.058 |
+| Gelu [1,197,3072] | 0.177 | 0.177 | 0.177 |
+| Erf [1,197,3072] | 0.152 | 0.152 | 0.152 |
+| LayerNorm [1,197,3072] | 0.143 | 0.143 | 0.143 |
+| LayerNorm [1,197,768] | 0.036 | 0.036 | 0.036 |
+| Graph MatMul+Bias [1,197,768]x[768,3072] | 1.764 | 1.686 | 6.155 |
+| Graph MatMul+Bias [1,197,3072]x[3072,768] | 1.431 | 1.597 | 6.101 |
+| Graph MatMul+Bias [1,197,768]x[768,768] | 0.307 | 0.307 | 1.303 |
+| Graph MatMul+Bias 2D [197,768]x[768,3072] | 1.965 | 1.979 | 6.173 |
+| Graph exact GELU subgraph [1,197,3072] | 0.177 | 0.177 | 0.177 |
+| Graph MatMul+Bias+GELU [1,197,768]x[768,3072] | 2.082 | 2.156 | 6.333 |
+| Graph LayerNorm alone [1,197,768] | 0.037 | 0.037 | 0.037 |
+| Graph Residual Add+LayerNorm [1,197,768] | 0.049 | 0.049 | 0.049 |
 
 The pure-Nim `Gemm` fallback (parallel 4x16 SIMD tiles over 256-column L2
 panels, fused bias/GELU epilogue, stack-backed batch offsets) runs
@@ -430,25 +433,6 @@ MobileNetV2 min improves from ~3.26 ms to ~2.98 ms. New graph fusions on the
 same build cut an unfused SiLU subgraph (`Sigmoid+Mul`) on `[1,197,3072]` from
 0.264 ms to 0.153 ms and an attention `MatMul*scale+Softmax` block on
 `[1,12,197,197]` from 1.095 ms to 0.837 ms.
-
-### Cross-engine ViT inference check (`Falconsai/nsfw_image_detection`)
-
-Re-measured 2026-12-24 on Apple M1 (macOS 27.3.1 arm64, f32, Nim 2.2.12
-`-d:release`, ONNX opset 17 exported via `torch.onnx.export`, `[1,3,224,224]`
-input, five rotated interleaved sessions of 10 warmup + 50 timed runs; medians
-of session mins / medians):
-
-| Engine / build | min (ms) | median (ms) |
-|---|---:|---:|
-| tract before fusion/kernel work (709 optimized nodes, 2026-12-24 baseline) | 247.5 | 249.6 |
-| tract with fusion + kernel optimizations, AMX default (540 nodes) | 101.4 | 110.6 |
-| tract with fusion + kernel optimizations, `-d:tractNoAmx` BLAS (540 nodes) | 101.1 | 104.1 |
-| ONNX Runtime (`CPUExecutionProvider`, 4 threads) | 119.0 | 121.9 |
-
-Max logit difference vs ORT across four test inputs is `9.54e-7` on the AMX
-build and `1.19e-6` on the `-d:tractNoAmx` BLAS build. On this ViT, batched
-MatMul routed through system BLAS (`-d:tractNoAmx`) beats the default AMX
-batched MatMul path (104.1 ms vs 110.6 ms median).
 
 Full `nimble test` passes on default AMX builds, and all six test binaries also
 pass under `-d:release -d:tractNoAmx` (BLAS) and
